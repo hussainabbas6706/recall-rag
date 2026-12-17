@@ -40,7 +40,12 @@ from app.vault_session import collection_name_for_vault, vault_session
 from app.vectorstore import get_qdrant_client, search_chunks
 
 logger = logging.getLogger(__name__)
-logging.getLogger("app").setLevel(logging.INFO)
+_app_logger = logging.getLogger("app")
+_app_logger.setLevel(logging.INFO)
+if not _app_logger.handlers:
+    _log_handler = logging.StreamHandler()
+    _log_handler.setFormatter(logging.Formatter("%(levelname)s:     %(name)s - %(message)s"))
+    _app_logger.addHandler(_log_handler)
 EXPLICIT_TARGET_UNRESOLVED_ANSWER = (
     "I couldn't find that source in the indexed notes or it could not be resolved uniquely. "
     "Please check the filename and heading."
@@ -297,10 +302,16 @@ def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
     collection_name = collection_name_for_vault(selection.path)
     history = payload.history[-8:]
     context_note = None
+    retrieval_started = perf_counter()
+    route = "vector"
+    sparse_rrf_ms = 0.0
+    rerank_ms = 0.0
+    prompt_ms = 0.0
     try:
         client = get_qdrant_client()
         explicit_reference = parse_explicit_reference(payload.query)
         if explicit_reference is not None:
+            route = "scoped"
             file_reference, heading_reference = explicit_reference
             scoped_results = retrieve_heading_scoped_chunks(
                 client=client,
@@ -334,6 +345,8 @@ def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
             )
             candidates = dense_candidates
             if settings.enable_hybrid_search and dense_candidates:
+                route = "hybrid"
+                sparse_started = perf_counter()
                 try:
                     bm25_index = get_bm25_index_for_collection(client, collection_name)
                     sparse_candidates = bm25_index.search(payload.query, top_k=settings.sparse_top_k)
@@ -345,12 +358,16 @@ def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
                         )
                 except Exception as e:  # noqa: BLE001
                     logger.warning('Sparse retrieval failed: %s; using dense candidates', e)
+                finally:
+                    sparse_rrf_ms = (perf_counter() - sparse_started) * 1000
             if settings.enable_reranker and candidates:
+                rerank_started = perf_counter()
                 results = rerank_search_results(
                     query=payload.query,
                     results=candidates,
                     top_k=payload.top_k,
                 )
+                rerank_ms = (perf_counter() - rerank_started) * 1000
             else:
                 results = candidates[:payload.top_k]
     except ValueError as error:
@@ -361,15 +378,38 @@ def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
             detail=f"Failed to query vectorstore: {error}",
         ) from error
 
+    retrieval_total_ms = (perf_counter() - retrieval_started) * 1000
+
     if not results:
+        logger.info(
+            "timing stage=chat.pipeline route=%s retrieval_total_ms=%.2f sparse_rrf_ms=%.2f "
+            "rerank_ms=%.2f prompt_ms=0.00 result_count=0",
+            route,
+            retrieval_total_ms,
+            sparse_rrf_ms,
+            rerank_ms,
+        )
         return ChatResponse(answer=INSUFFICIENT_CONTEXT_ANSWER, citations=[])
 
+    prompt_started = perf_counter()
     ordered_results = sort_results_sequentially(results)
     prompt = build_rag_prompt(
         payload.query,
         ordered_results,
         history=history,
         context_note=context_note,
+    )
+    prompt_ms = (perf_counter() - prompt_started) * 1000
+    logger.info(
+        "timing stage=chat.pipeline route=%s retrieval_total_ms=%.2f sparse_rrf_ms=%.2f "
+        "rerank_ms=%.2f prompt_ms=%.2f result_count=%d prompt_chars=%d",
+        route,
+        retrieval_total_ms,
+        sparse_rrf_ms,
+        rerank_ms,
+        prompt_ms,
+        len(ordered_results),
+        len(prompt),
     )
 
     try:
