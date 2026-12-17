@@ -47,6 +47,7 @@ class VaultSelectionResponse(BaseModel):
     vault_id: UUID
     name: str
     entries: list[VaultEntry]
+    is_indexed: bool = False
 
 
 class Chunk(BaseModel):

@@ -380,3 +380,41 @@ def test_vault_select_rejects_symlink_root_when_supported(tmp_path: Path) -> Non
     assert response.status_code == 400
     assert "symbolic link" in response.json()["detail"]
     assert str(tmp_path) not in response.text
+
+
+def test_vault_selection_reports_indexed_when_qdrant_collection_has_points(
+    selected_fixture_vault,
+) -> None:
+    fake_qdrant = SimpleNamespace(
+        collection_exists=lambda collection_name: True,
+        count=lambda collection_name, exact=False: SimpleNamespace(count=4),
+    )
+    with patch("app.main.get_qdrant_client", return_value=fake_qdrant):
+        response = client.get("/vault/selection")
+
+    assert response.status_code == 200
+    assert response.json()["is_indexed"] is True
+
+
+def test_vault_selection_reports_not_indexed_when_qdrant_collection_empty(
+    selected_fixture_vault,
+) -> None:
+    fake_qdrant = SimpleNamespace(
+        collection_exists=lambda collection_name: True,
+        count=lambda collection_name, exact=False: SimpleNamespace(count=0),
+    )
+    with patch("app.main.get_qdrant_client", return_value=fake_qdrant):
+        response = client.get("/vault/selection")
+
+    assert response.status_code == 200
+    assert response.json()["is_indexed"] is False
+
+
+def test_vault_selection_reports_not_indexed_when_qdrant_unreachable(
+    selected_fixture_vault,
+) -> None:
+    with patch("app.main.get_qdrant_client", side_effect=RuntimeError("Qdrant down")):
+        response = client.get("/vault/selection")
+
+    assert response.status_code == 200
+    assert response.json()["is_indexed"] is False

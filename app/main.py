@@ -139,6 +139,19 @@ def get_vault(request: Request) -> VaultResponse:
     return VaultResponse(entries=entries)
 
 
+def _is_vault_indexed(vault_path) -> bool:
+    """Return True if the vault's Qdrant collection exists and contains at least one chunk."""
+    try:
+        collection_name = collection_name_for_vault(vault_path)
+        client = get_qdrant_client()
+        if not client.collection_exists(collection_name=collection_name):
+            return False
+        return client.count(collection_name=collection_name, exact=False).count > 0
+    except Exception as error:  # noqa: BLE001
+        logger.debug("Could not inspect Qdrant index state: %s", error)
+        return False
+
+
 @app.get("/vault/selection", response_model=VaultSelectionResponse)
 def get_vault_selection(request: Request) -> VaultSelectionResponse | Response:
     """Return the active in-memory selection without exposing its absolute path."""
@@ -157,7 +170,12 @@ def get_vault_selection(request: Request) -> VaultSelectionResponse | Response:
             status_code=409,
             detail="The selected vault is no longer available. Select it again.",
         ) from error
-    return VaultSelectionResponse(vault_id=selection.vault_id, name=selection.name, entries=entries)
+    return VaultSelectionResponse(
+        vault_id=selection.vault_id,
+        name=selection.name,
+        entries=entries,
+        is_indexed=_is_vault_indexed(selection.path),
+    )
 
 
 @app.post("/vault/select", response_model=VaultSelectionResponse)
@@ -192,6 +210,7 @@ def select_vault(request: Request) -> VaultSelectionResponse | Response:
         vault_id=selection.vault_id,
         name=selection.name,
         entries=entries,
+        is_indexed=_is_vault_indexed(selection.path),
     )
 
 

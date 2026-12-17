@@ -9,6 +9,54 @@ import {
   selectVaultFolder,
 } from './api.js'
 
+const CHAT_STORAGE_PREFIX = 'recall.chat.v1:'
+
+function loadStoredMessages(vaultId) {
+  if (!vaultId) {
+    return []
+  }
+  try {
+    const raw = window.localStorage.getItem(`${CHAT_STORAGE_PREFIX}${vaultId}`)
+    if (!raw) {
+      return []
+    }
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) {
+      return []
+    }
+    return parsed.filter(
+      (item) =>
+        item
+        && (item.role === 'user' || item.role === 'assistant')
+        && typeof item.content === 'string',
+    )
+  } catch {
+    return []
+  }
+}
+
+function saveStoredMessages(vaultId, messages) {
+  if (!vaultId) {
+    return
+  }
+  try {
+    window.localStorage.setItem(`${CHAT_STORAGE_PREFIX}${vaultId}`, JSON.stringify(messages))
+  } catch {
+    // Ignore storage quota or private-browsing errors cleanly.
+  }
+}
+
+function clearStoredMessages(vaultId) {
+  if (!vaultId) {
+    return
+  }
+  try {
+    window.localStorage.removeItem(`${CHAT_STORAGE_PREFIX}${vaultId}`)
+  } catch {
+    // Ignore storage errors cleanly.
+  }
+}
+
 function buildVaultTree(entries) {
   const root = { children: [] }
   for (const entry of entries) {
@@ -128,6 +176,7 @@ function App() {
     getVaultSelection({ signal: controller.signal })
       .then((selection) => {
         setVault({ status: selection ? 'connected' : 'empty', selection, error: '' })
+        setMessages(selection ? loadStoredMessages(selection.vault_id) : [])
       })
       .catch((error) => {
         if (error.name !== 'AbortError') {
@@ -143,7 +192,9 @@ function App() {
     unavailable: 'Recall API is unavailable',
   }[health.status]
   const selectedVault = vault.selection
-  const isIndexed = ingestion.status === 'success' && ingestion.vaultId === selectedVault?.vault_id
+  const isIndexed =
+    (ingestion.status === 'success' && ingestion.vaultId === selectedVault?.vault_id)
+    || Boolean(selectedVault?.is_indexed)
   const busy = selectingVault || ingestion.status === 'loading' || chatStatus === 'loading'
 
   async function handleSelectVault() {
@@ -156,7 +207,7 @@ function App() {
       }
       setVault({ status: 'connected', selection, error: '' })
       setIngestion({ status: 'idle', vaultId: null, result: null, error: '' })
-      setMessages([])
+      setMessages(loadStoredMessages(selection.vault_id))
       setQuestion('')
       setChatStatus('idle')
       setChatError('')
@@ -175,7 +226,6 @@ function App() {
     try {
       const result = await ingestVault(selectedVault.vault_id)
       setIngestion({ status: 'success', vaultId: selectedVault.vault_id, result, error: '' })
-      setMessages([])
       setChatStatus('idle')
       setChatError('')
     } catch (error) {
@@ -186,6 +236,16 @@ function App() {
         error: error.message,
       })
     }
+  }
+
+  function handleClearChat() {
+    if (!selectedVault || chatStatus === 'loading') {
+      return
+    }
+    clearStoredMessages(selectedVault.vault_id)
+    setMessages([])
+    setChatStatus('idle')
+    setChatError('')
   }
 
   async function handleChatSubmit(event) {
@@ -207,11 +267,15 @@ function App() {
     const history = messages.map(({ role, content }) => ({ role, content }))
     try {
       const result = await chatWithRecall(selectedVault.vault_id, submittedQuestion, history)
-      setMessages((current) => [
-        ...current,
-        { role: 'user', content: submittedQuestion },
-        { role: 'assistant', content: result.answer, citations: result.citations || [] },
-      ])
+      setMessages((current) => {
+        const next = [
+          ...current,
+          { role: 'user', content: submittedQuestion },
+          { role: 'assistant', content: result.answer, citations: result.citations || [] },
+        ]
+        saveStoredMessages(selectedVault.vault_id, next)
+        return next
+      })
       setQuestion('')
       setChatStatus('idle')
     } catch (error) {
@@ -392,12 +456,24 @@ function App() {
         </article>
 
         <article className="panel chat-panel" aria-labelledby="chat-title">
-          <div className="panel-heading">
-            <div className="section-icon" aria-hidden="true">05</div>
-            <div>
-              <p className="eyebrow">GROUNDED CONVERSATION</p>
-              <h2 id="chat-title">Chat with {selectedVault?.name || 'your vault'}</h2>
+          <div className="panel-heading-row">
+            <div className="panel-heading">
+              <div className="section-icon" aria-hidden="true">05</div>
+              <div>
+                <p className="eyebrow">GROUNDED CONVERSATION</p>
+                <h2 id="chat-title">Chat with {selectedVault?.name || 'your vault'}</h2>
+              </div>
             </div>
+            {messages.length > 0 && (
+              <button
+                className="button button-secondary button-compact"
+                type="button"
+                onClick={handleClearChat}
+                disabled={chatStatus === 'loading'}
+              >
+                Clear chat
+              </button>
+            )}
           </div>
           <p className="panel-copy">
             Follow-up questions use this conversation and retrieve evidence from the selected
