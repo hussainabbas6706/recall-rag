@@ -1,7 +1,7 @@
 """Tests for explicit file-and-heading retrieval."""
 
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient, models
@@ -375,10 +375,10 @@ def test_chat_rejects_missing_explicit_target_without_fallback(selected_fixture_
         )
 
     assert response.status_code == 200
-    assert response.json() == {
-        "answer": EXPLICIT_TARGET_UNRESOLVED_ANSWER,
-        "citations": [],
-    }
+    data = response.json()
+    assert data["answer"] == EXPLICIT_TARGET_UNRESOLVED_ANSWER
+    assert data["citations"] == []
+    assert UUID(data["conversation_id"])
     generate.assert_not_called()
 
 
@@ -400,10 +400,10 @@ def test_chat_rejects_missing_explicit_filename_without_fallback(selected_fixtur
         )
 
     assert response.status_code == 200
-    assert response.json() == {
-        "answer": EXPLICIT_TARGET_UNRESOLVED_ANSWER,
-        "citations": [],
-    }
+    data = response.json()
+    assert data["answer"] == EXPLICIT_TARGET_UNRESOLVED_ANSWER
+    assert data["citations"] == []
+    assert UUID(data["conversation_id"])
     generate.assert_not_called()
 
 
@@ -428,10 +428,10 @@ def test_chat_treats_ambiguous_reference_as_unresolved_explicit_target(selected_
         )
 
     assert response.status_code == 200
-    assert response.json() == {
-        "answer": EXPLICIT_TARGET_UNRESOLVED_ANSWER,
-        "citations": [],
-    }
+    data = response.json()
+    assert data["answer"] == EXPLICIT_TARGET_UNRESOLVED_ANSWER
+    assert data["citations"] == []
+    assert UUID(data["conversation_id"])
     generate.assert_not_called()
 
 
@@ -450,10 +450,10 @@ def test_ordinary_no_results_stays_generic(selected_fixture_vault) -> None:
         )
 
     assert response.status_code == 200
-    assert response.json() == {
-        "answer": "I don't have enough information to answer that.",
-        "citations": [],
-    }
+    data = response.json()
+    assert data["answer"] == "I don't have enough information to answer that."
+    assert data["citations"] == []
+    assert UUID(data["conversation_id"])
     generate.assert_not_called()
 
 

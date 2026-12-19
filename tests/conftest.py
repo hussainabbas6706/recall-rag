@@ -5,6 +5,8 @@ import re
 
 import pytest
 
+from app.config import get_settings
+from app.storage import reset_conversation_store
 from app.vault_session import vault_session
 
 
@@ -38,10 +40,16 @@ def deterministic_embeddings() -> DeterministicEmbeddings:
 
 
 @pytest.fixture(autouse=True)
-def clear_selected_vault():
+def clear_selected_vault(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "test_recall.db"))
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    get_settings.cache_clear()
+    reset_conversation_store()
     vault_session.clear()
     yield
     vault_session.clear()
+    reset_conversation_store()
+    get_settings.cache_clear()
 
 
 @pytest.fixture

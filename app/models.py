@@ -92,6 +92,10 @@ class ChatRequest(SearchRequest):
     """Input for generating an answer from retrieved vault chunks."""
 
     history: list["ChatMessage"] = Field(default_factory=list, max_length=12)
+    conversation_id: UUID | None = Field(
+        default=None,
+        description="Optional persistent conversation thread ID",
+    )
 
 
 class ChatCitation(BaseModel):
@@ -107,3 +111,44 @@ class ChatCitation(BaseModel):
 class ChatResponse(BaseModel):
     answer: str
     citations: list[ChatCitation]
+    conversation_id: UUID | None = None
+
+
+class ConversationCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    vault_id: UUID
+    title: str | None = Field(default=None, max_length=120)
+
+
+class ConversationUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    vault_id: UUID
+    title: str = Field(min_length=1, max_length=120)
+
+
+class ConversationSummary(BaseModel):
+    id: UUID
+    title: str
+    created_at: str
+    updated_at: str
+    message_count: int = 0
+
+
+class ConversationListResponse(BaseModel):
+    conversations: list[ConversationSummary]
+
+
+class StoredChatMessage(BaseModel):
+    id: UUID
+    role: Literal["user", "assistant"]
+    content: str
+    citations: list[ChatCitation] = Field(default_factory=list)
+    created_at: str
+
+
+class ConversationDetail(ConversationSummary):
+    summary: str | None = None
+    summary_message_count: int = 0
+    messages: list[StoredChatMessage] = Field(default_factory=list)

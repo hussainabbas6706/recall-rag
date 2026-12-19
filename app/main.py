@@ -3,11 +3,18 @@
 import ipaddress
 import logging
 from time import perf_counter
+from typing import Annotated
 from urllib.parse import urlsplit
+from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 
 from app.config import get_settings
+from app.context import (
+    contextualize_query,
+    maybe_summarize_conversation,
+    select_prompt_context,
+)
 from app.generator import generate_answer
 from app.hybrid import get_bm25_index_for_collection, reciprocal_rank_fusion
 from app.indexing import index_vault_incrementally
@@ -16,6 +23,11 @@ from app.models import (
     ChatCitation,
     ChatRequest,
     ChatResponse,
+    ConversationCreateRequest,
+    ConversationDetail,
+    ConversationListResponse,
+    ConversationSummary,
+    ConversationUpdateRequest,
     HealthResponse,
     IngestRequest,
     IngestResponse,
@@ -35,8 +47,9 @@ from app.scoped_retrieval import (
     parse_explicit_reference,
     retrieve_heading_scoped_chunks,
 )
+from app.storage import derive_conversation_title, get_conversation_store
 from app.vault_picker import choose_vault_directory
-from app.vault_session import collection_name_for_vault, vault_session
+from app.vault_session import SelectedVault, collection_name_for_vault, vault_session
 from app.vectorstore import get_qdrant_client, search_chunks
 
 logger = logging.getLogger(__name__)
@@ -152,20 +165,81 @@ def _is_vault_indexed(vault_path) -> bool:
         return False
 
 
+def _require_selected_vault(vault_id: UUID) -> SelectedVault:
+    selection = vault_session.resolve(vault_id)
+    if selection is None:
+        raise HTTPException(
+            status_code=409,
+            detail="This vault selection is no longer active. Select the vault again.",
+        )
+    return selection
+
+
+def _persist_chat_turn(
+    *,
+    collection_name: str,
+    existing_conversation: ConversationDetail | None,
+    query: str,
+    answer: str,
+    citations: list[ChatCitation],
+    background_tasks: BackgroundTasks | None = None,
+) -> ChatResponse:
+    try:
+        store = get_conversation_store()
+        if existing_conversation is None:
+            created = store.create_conversation(
+                collection_name=collection_name,
+                title=derive_conversation_title(query),
+            )
+            conversation_id = created.id
+        else:
+            conversation_id = existing_conversation.id
+            if not existing_conversation.messages and existing_conversation.title == "New chat":
+                store.rename_conversation(
+                    conversation_id=conversation_id,
+                    collection_name=collection_name,
+                    title=derive_conversation_title(query),
+                )
+        store.add_message(conversation_id, collection_name, "user", query)
+        store.add_message(conversation_id, collection_name, "assistant", answer, citations)
+    except Exception as error:
+        logger.exception("Failed to persist chat turn")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to save conversation: {error}",
+        ) from error
+    if background_tasks is not None:
+        background_tasks.add_task(
+            maybe_summarize_conversation,
+            conversation_id,
+            collection_name,
+        )
+    return ChatResponse(answer=answer, citations=citations, conversation_id=conversation_id)
+
+
 @app.get("/vault/selection", response_model=VaultSelectionResponse)
 def get_vault_selection(request: Request) -> VaultSelectionResponse | Response:
-    """Return the active in-memory selection without exposing its absolute path."""
+    """Return the active vault selection, restoring from local storage if needed."""
     require_local_application(request)
+    store = get_conversation_store()
     selection = vault_session.current()
     if selection is None:
-        return Response(status_code=204)
+        stored = store.get_active_vault()
+        if stored is None:
+            return Response(status_code=204)
+        selection = vault_session.restore(stored.vault_id, stored.path)
+        if selection is None:
+            store.clear_active_vault()
+            return Response(status_code=204)
     if vault_session.resolve(selection.vault_id) is None:
         vault_session.clear()
+        store.clear_active_vault()
         return Response(status_code=204)
     try:
         entries = list_vault_entries(selection.path)
     except (OSError, ValueError) as error:
         vault_session.clear()
+        store.clear_active_vault()
         raise HTTPException(
             status_code=409,
             detail="The selected vault is no longer available. Select it again.",
@@ -206,12 +280,105 @@ def select_vault(request: Request) -> VaultSelectionResponse | Response:
             detail="The selected folder is unavailable or is not a readable directory.",
         ) from error
 
+    get_conversation_store().save_active_vault(selection.vault_id, selection.path)
     return VaultSelectionResponse(
         vault_id=selection.vault_id,
         name=selection.name,
         entries=entries,
         is_indexed=_is_vault_indexed(selection.path),
     )
+
+
+@app.get("/conversations", response_model=ConversationListResponse)
+def list_conversations(
+    request: Request,
+    vault_id: Annotated[UUID, Query(description="Active vault identifier")],
+) -> ConversationListResponse:
+    """List saved conversation threads for the active vault, newest first."""
+    require_local_application(request)
+    selection = _require_selected_vault(vault_id)
+    collection_name = collection_name_for_vault(selection.path)
+    conversations = get_conversation_store().list_conversations(collection_name)
+    return ConversationListResponse(conversations=conversations)
+
+
+@app.post("/conversations", response_model=ConversationSummary, status_code=201)
+def create_conversation(
+    payload: ConversationCreateRequest,
+    request: Request,
+) -> ConversationSummary:
+    """Create a new empty conversation thread scoped to the active vault."""
+    require_local_application(request)
+    selection = _require_selected_vault(payload.vault_id)
+    collection_name = collection_name_for_vault(selection.path)
+    return get_conversation_store().create_conversation(
+        collection_name=collection_name,
+        title=payload.title,
+    )
+
+
+@app.get("/conversations/{conversation_id}", response_model=ConversationDetail)
+def get_conversation(
+    conversation_id: UUID,
+    request: Request,
+    vault_id: Annotated[UUID, Query(description="Active vault identifier")],
+) -> ConversationDetail:
+    """Fetch a conversation thread and its ordered messages for the active vault."""
+    require_local_application(request)
+    selection = _require_selected_vault(vault_id)
+    collection_name = collection_name_for_vault(selection.path)
+    conversation = get_conversation_store().get_conversation(conversation_id, collection_name)
+    if conversation is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found for the active vault.",
+        )
+    return conversation
+
+
+@app.patch("/conversations/{conversation_id}", response_model=ConversationSummary)
+def rename_conversation(
+    conversation_id: UUID,
+    payload: ConversationUpdateRequest,
+    request: Request,
+) -> ConversationSummary:
+    """Rename a conversation thread belonging to the active vault."""
+    require_local_application(request)
+    selection = _require_selected_vault(payload.vault_id)
+    collection_name = collection_name_for_vault(selection.path)
+    try:
+        updated = get_conversation_store().rename_conversation(
+            conversation_id=conversation_id,
+            collection_name=collection_name,
+            title=payload.title,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if updated is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found for the active vault.",
+        )
+    return updated
+
+
+@app.delete("/conversations/{conversation_id}", status_code=204)
+def delete_conversation(
+    conversation_id: UUID,
+    request: Request,
+    vault_id: Annotated[UUID, Query(description="Active vault identifier")],
+) -> Response:
+    """Delete a conversation thread and all of its stored messages."""
+    require_local_application(request)
+    selection = _require_selected_vault(vault_id)
+    collection_name = collection_name_for_vault(selection.path)
+    deleted = get_conversation_store().delete_conversation(conversation_id, collection_name)
+    if not deleted:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found for the active vault.",
+        )
+    return Response(status_code=204)
 
 
 @app.post("/ingest", response_model=IngestResponse)
@@ -309,17 +476,37 @@ def search_vault(payload: SearchRequest, request: Request) -> SearchResponse:
 
 
 @app.post("/chat", response_model=ChatResponse)
-def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
+def chat_with_vault(
+    payload: ChatRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> ChatResponse:
     """Retrieve relevant notes and generate an answer with source references."""
     require_local_application(request)
-    selection = vault_session.resolve(payload.vault_id)
-    if selection is None:
-        raise HTTPException(
-            status_code=409,
-            detail="This vault selection is no longer active. Select the vault again.",
-        )
+    selection = _require_selected_vault(payload.vault_id)
     collection_name = collection_name_for_vault(selection.path)
-    history = payload.history[-8:]
+
+    existing_conversation: ConversationDetail | None = None
+    if payload.conversation_id is not None:
+        existing_conversation = get_conversation_store().get_conversation(
+            payload.conversation_id,
+            collection_name=collection_name,
+        )
+        if existing_conversation is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found for the active vault.",
+            )
+
+    if existing_conversation is not None and existing_conversation.messages:
+        conversation_summary, history = select_prompt_context(
+            existing_conversation.messages,
+            summary=existing_conversation.summary,
+            summary_message_count=existing_conversation.summary_message_count,
+        )
+    else:
+        conversation_summary, history = select_prompt_context(payload.history)
+
     context_note = None
     retrieval_started = perf_counter()
     route = "vector"
@@ -339,9 +526,13 @@ def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
                 heading_reference=heading_reference,
             )
             if scoped_results is None:
-                return ChatResponse(
+                return _persist_chat_turn(
+                    collection_name=collection_name,
+                    existing_conversation=existing_conversation,
+                    query=payload.query,
                     answer=EXPLICIT_TARGET_UNRESOLVED_ANSWER,
                     citations=[],
+                    background_tasks=background_tasks,
                 )
             if sum(len(result.chunk.content) for result in scoped_results) > MAX_SCOPED_CONTEXT_CHARS:
                 context_note = (
@@ -350,8 +541,10 @@ def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
                 )
             results = scoped_results
         else:
-            retrieval_query = "\n".join(
-                [*(f"{message.role}: {message.content}" for message in history), payload.query]
+            retrieval_query = contextualize_query(
+                payload.query,
+                history,
+                summary=conversation_summary,
             )
             settings = get_settings()
             candidates_k = max(payload.top_k, settings.rerank_candidates_k) if settings.enable_reranker else payload.top_k
@@ -368,7 +561,9 @@ def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
                 sparse_started = perf_counter()
                 try:
                     bm25_index = get_bm25_index_for_collection(client, collection_name)
-                    sparse_candidates = bm25_index.search(payload.query, top_k=settings.sparse_top_k)
+                    sparse_candidates = bm25_index.search(
+                        retrieval_query, top_k=settings.sparse_top_k
+                    )
                     if sparse_candidates:
                         candidates = reciprocal_rank_fusion(
                             [dense_candidates, sparse_candidates],
@@ -382,7 +577,7 @@ def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
             if settings.enable_reranker and candidates:
                 rerank_started = perf_counter()
                 results = rerank_search_results(
-                    query=payload.query,
+                    query=retrieval_query,
                     results=candidates,
                     top_k=payload.top_k,
                 )
@@ -408,7 +603,14 @@ def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
             sparse_rrf_ms,
             rerank_ms,
         )
-        return ChatResponse(answer=INSUFFICIENT_CONTEXT_ANSWER, citations=[])
+        return _persist_chat_turn(
+            collection_name=collection_name,
+            existing_conversation=existing_conversation,
+            query=payload.query,
+            answer=INSUFFICIENT_CONTEXT_ANSWER,
+            citations=[],
+            background_tasks=background_tasks,
+        )
 
     prompt_started = perf_counter()
     ordered_results = sort_results_sequentially(results)
@@ -417,6 +619,7 @@ def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
         ordered_results,
         history=history,
         context_note=context_note,
+        conversation_summary=conversation_summary,
     )
     prompt_ms = (perf_counter() - prompt_started) * 1000
     logger.info(
@@ -440,7 +643,14 @@ def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
         ) from error
 
     if INSUFFICIENT_CONTEXT_ANSWER in answer:
-        return ChatResponse(answer=INSUFFICIENT_CONTEXT_ANSWER, citations=[])
+        return _persist_chat_turn(
+            collection_name=collection_name,
+            existing_conversation=existing_conversation,
+            query=payload.query,
+            answer=INSUFFICIENT_CONTEXT_ANSWER,
+            citations=[],
+            background_tasks=background_tasks,
+        )
 
     citations = [
         ChatCitation(
@@ -450,4 +660,11 @@ def chat_with_vault(payload: ChatRequest, request: Request) -> ChatResponse:
         )
         for reference, result in enumerate(ordered_results, start=1)
     ]
-    return ChatResponse(answer=answer, citations=citations)
+    return _persist_chat_turn(
+        collection_name=collection_name,
+        existing_conversation=existing_conversation,
+        query=payload.query,
+        answer=answer,
+        citations=citations,
+        background_tasks=background_tasks,
+    )

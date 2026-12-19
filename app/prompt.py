@@ -15,8 +15,8 @@ _SYSTEM_INSTRUCTION = (
     "you may reason, give opinions, and draw on general knowledge to provide a helpful answer — "
     "but always anchor your response in the context and cite the sources you used "
     "by their reference numbers, e.g. [1] or [1][2]. "
-    "Use the conversation history to resolve references and follow-up questions; "
-    "do not treat prior assistant messages as factual sources. "
+    "Use the conversation summary and history to resolve references and follow-up questions; "
+    "do not treat conversation summary or prior assistant messages as factual vault sources or cite them. "
     "If the question is completely unrelated to anything in the provided context, say exactly: "
     f"\"{INSUFFICIENT_CONTEXT_ANSWER}\" "
     "Do not invent vault-specific facts that are not in the context."
@@ -65,6 +65,7 @@ def build_rag_prompt(
     results: list[SearchResult],
     history: Sequence[ChatMessage] = (),
     context_note: str | None = None,
+    conversation_summary: str | None = None,
 ) -> str:
     """Build a grounded RAG prompt from a question and retrieved chunks.
 
@@ -73,6 +74,7 @@ def build_rag_prompt(
         results: Ranked search results from Qdrant, ordered best-first.
         history: Previous chat messages used to interpret follow-up questions.
         context_note: Optional retrieval limitation to disclose to the model.
+        conversation_summary: Optional summary of older turns in the thread.
 
     Returns:
         A formatted prompt string ready to send to the LLM.
@@ -89,6 +91,11 @@ def build_rag_prompt(
         )
 
     context_block = _format_context_block(results)
+    summary_section = (
+        f"--- CONVERSATION SUMMARY ---\n\n{conversation_summary.strip()}\n\n"
+        if conversation_summary and conversation_summary.strip()
+        else ""
+    )
     history_block = "\n".join(
         f"{message.role.title()}: {message.content}" for message in history
     )
@@ -108,6 +115,7 @@ def build_rag_prompt(
         f"--- CONTEXT ---\n\n"
         f"{context_block}\n\n"
         f"{context_note_section}"
+        f"{summary_section}"
         f"{history_section}"
         f"--- QUESTION ---\n\n"
         f"{clean_question}\n\n"

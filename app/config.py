@@ -14,6 +14,7 @@ class Settings(BaseSettings):
 
     gemini_api_key: str | None = Field(default=None, repr=False)
     vault_path: Path = Path("tests/fixtures/vault")
+    database_path: Path = Path("data/recall.db")
     qdrant_url: HttpUrl = "http://localhost:6333"
     local_embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     embedding_batch_size: int = Field(default=16, ge=1, le=16)

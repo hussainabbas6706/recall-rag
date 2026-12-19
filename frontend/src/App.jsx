@@ -1,57 +1,48 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import './App.css'
 import {
   API_BASE_URL,
   chatWithRecall,
+  deleteConversation,
+  getConversation,
   getHealth,
   getVaultSelection,
   ingestVault,
+  listConversations,
+  renameConversation,
   selectVaultFolder,
 } from './api.js'
 
-const CHAT_STORAGE_PREFIX = 'recall.chat.v1:'
+const ACTIVE_THREAD_PREFIX = 'recall.active_thread.v1:'
 
-function loadStoredMessages(vaultId) {
+function loadActiveThreadId(vaultId) {
   if (!vaultId) {
-    return []
+    return null
   }
   try {
-    const raw = window.localStorage.getItem(`${CHAT_STORAGE_PREFIX}${vaultId}`)
-    if (!raw) {
-      return []
-    }
-    const parsed = JSON.parse(raw)
-    if (!Array.isArray(parsed)) {
-      return []
-    }
-    return parsed.filter(
-      (item) =>
-        item
-        && (item.role === 'user' || item.role === 'assistant')
-        && typeof item.content === 'string',
-    )
+    return window.localStorage.getItem(`${ACTIVE_THREAD_PREFIX}${vaultId}`)
   } catch {
-    return []
+    return null
   }
 }
 
-function saveStoredMessages(vaultId, messages) {
-  if (!vaultId) {
+function saveActiveThreadId(vaultId, conversationId) {
+  if (!vaultId || !conversationId) {
     return
   }
   try {
-    window.localStorage.setItem(`${CHAT_STORAGE_PREFIX}${vaultId}`, JSON.stringify(messages))
+    window.localStorage.setItem(`${ACTIVE_THREAD_PREFIX}${vaultId}`, conversationId)
   } catch {
     // Ignore storage quota or private-browsing errors cleanly.
   }
 }
 
-function clearStoredMessages(vaultId) {
+function clearActiveThreadId(vaultId) {
   if (!vaultId) {
     return
   }
   try {
-    window.localStorage.removeItem(`${CHAT_STORAGE_PREFIX}${vaultId}`)
+    window.localStorage.removeItem(`${ACTIVE_THREAD_PREFIX}${vaultId}`)
   } catch {
     // Ignore storage errors cleanly.
   }
@@ -117,7 +108,7 @@ function ChatTurn({ message }) {
       {!isUser && (
         <div className="citations">
           <h3>Sources & Evidence</h3>
-          {message.citations.length > 0 ? (
+          {message.citations?.length > 0 ? (
             <ol className="citation-list">
               {message.citations.map((citation) => (
                 <li key={`${citation.reference}-${citation.source_path}-${citation.heading_path.join('/')}`}>
@@ -152,10 +143,57 @@ function App() {
   const [selectingVault, setSelectingVault] = useState(false)
   const [selectionError, setSelectionError] = useState('')
   const [ingestion, setIngestion] = useState({ status: 'idle', vaultId: null, result: null, error: '' })
+  const [conversations, setConversations] = useState([])
+  const [conversationsLoading, setConversationsLoading] = useState(false)
+  const [threadLoading, setThreadLoading] = useState(false)
+  const [activeConversationId, setActiveConversationId] = useState(null)
+  const [editingConversationId, setEditingConversationId] = useState(null)
+  const [editingTitle, setEditingTitle] = useState('')
   const [question, setQuestion] = useState('')
   const [chatStatus, setChatStatus] = useState('idle')
   const [chatError, setChatError] = useState('')
   const [messages, setMessages] = useState([])
+  const transcriptEndRef = useRef(null)
+
+  async function syncVaultConversations(vaultId, { signal, preferredId } = {}) {
+    if (!vaultId) {
+      setConversations([])
+      setActiveConversationId(null)
+      setMessages([])
+      return
+    }
+    setConversationsLoading(true)
+    try {
+      const list = await listConversations(vaultId, { signal })
+      if (signal?.aborted) {
+        return
+      }
+      setConversations(list)
+      const storedId = preferredId ?? loadActiveThreadId(vaultId)
+      const target = list.find((item) => item.id === storedId) || list[0] || null
+      if (!target) {
+        clearActiveThreadId(vaultId)
+        setActiveConversationId(null)
+        setMessages([])
+        return
+      }
+      const detail = await getConversation(vaultId, target.id, { signal })
+      if (signal?.aborted) {
+        return
+      }
+      setActiveConversationId(detail.id)
+      setMessages(detail.messages || [])
+      saveActiveThreadId(vaultId, detail.id)
+    } catch (error) {
+      if (error.name !== 'AbortError') {
+        setChatError(error.message)
+      }
+    } finally {
+      if (!signal?.aborted) {
+        setConversationsLoading(false)
+      }
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController()
@@ -176,7 +214,13 @@ function App() {
     getVaultSelection({ signal: controller.signal })
       .then((selection) => {
         setVault({ status: selection ? 'connected' : 'empty', selection, error: '' })
-        setMessages(selection ? loadStoredMessages(selection.vault_id) : [])
+        if (selection) {
+          syncVaultConversations(selection.vault_id, { signal: controller.signal })
+        } else {
+          setConversations([])
+          setActiveConversationId(null)
+          setMessages([])
+        }
       })
       .catch((error) => {
         if (error.name !== 'AbortError') {
@@ -185,6 +229,12 @@ function App() {
       })
     return () => controller.abort()
   }, [])
+
+  useEffect(() => {
+    if (messages.length > 0) {
+      transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
+  }, [messages.length, chatStatus])
 
   const statusMessage = {
     checking: 'Checking Recall API…',
@@ -195,7 +245,7 @@ function App() {
   const isIndexed =
     (ingestion.status === 'success' && ingestion.vaultId === selectedVault?.vault_id)
     || Boolean(selectedVault?.is_indexed)
-  const busy = selectingVault || ingestion.status === 'loading' || chatStatus === 'loading'
+  const busy = selectingVault || ingestion.status === 'loading' || chatStatus === 'loading' || threadLoading
 
   async function handleSelectVault() {
     setSelectingVault(true)
@@ -207,10 +257,11 @@ function App() {
       }
       setVault({ status: 'connected', selection, error: '' })
       setIngestion({ status: 'idle', vaultId: null, result: null, error: '' })
-      setMessages(loadStoredMessages(selection.vault_id))
+      setEditingConversationId(null)
       setQuestion('')
       setChatStatus('idle')
       setChatError('')
+      await syncVaultConversations(selection.vault_id)
     } catch (error) {
       setSelectionError(error.message)
     } finally {
@@ -238,18 +289,102 @@ function App() {
     }
   }
 
-  function handleClearChat() {
-    if (!selectedVault || chatStatus === 'loading') {
+  function handleNewChat() {
+    if (!selectedVault || busy) {
       return
     }
-    clearStoredMessages(selectedVault.vault_id)
+    clearActiveThreadId(selectedVault.vault_id)
+    setActiveConversationId(null)
+    setEditingConversationId(null)
     setMessages([])
     setChatStatus('idle')
     setChatError('')
   }
 
-  async function handleChatSubmit(event) {
+  async function handleSelectConversation(conversationId) {
+    if (!selectedVault || busy || conversationId === activeConversationId) {
+      return
+    }
+    setThreadLoading(true)
+    setChatError('')
+    setEditingConversationId(null)
+    try {
+      const detail = await getConversation(selectedVault.vault_id, conversationId)
+      setActiveConversationId(detail.id)
+      setMessages(detail.messages || [])
+      saveActiveThreadId(selectedVault.vault_id, detail.id)
+      setChatStatus('idle')
+    } catch (error) {
+      setChatStatus('error')
+      setChatError(error.message)
+    } finally {
+      setThreadLoading(false)
+    }
+  }
+
+  function handleStartRename(conversation) {
+    setEditingConversationId(conversation.id)
+    setEditingTitle(conversation.title)
+  }
+
+  function handleCancelRename() {
+    setEditingConversationId(null)
+    setEditingTitle('')
+  }
+
+  async function handleRenameSubmit(event, conversationId) {
     event.preventDefault()
+    if (!selectedVault) {
+      return
+    }
+    const cleanTitle = editingTitle.trim()
+    if (!cleanTitle) {
+      handleCancelRename()
+      return
+    }
+    try {
+      const updated = await renameConversation(selectedVault.vault_id, conversationId, cleanTitle)
+      setConversations((current) =>
+        current.map((item) => (item.id === conversationId ? updated : item)),
+      )
+      handleCancelRename()
+    } catch (error) {
+      setChatStatus('error')
+      setChatError(error.message)
+    }
+  }
+
+  async function handleDeleteConversation(conversationId) {
+    if (!selectedVault || busy) {
+      return
+    }
+    setChatError('')
+    try {
+      await deleteConversation(selectedVault.vault_id, conversationId)
+      const remaining = conversations.filter((item) => item.id !== conversationId)
+      setConversations(remaining)
+      if (editingConversationId === conversationId) {
+        handleCancelRename()
+      }
+      if (activeConversationId === conversationId) {
+        if (remaining.length > 0) {
+          const nextDetail = await getConversation(selectedVault.vault_id, remaining[0].id)
+          setActiveConversationId(nextDetail.id)
+          setMessages(nextDetail.messages || [])
+          saveActiveThreadId(selectedVault.vault_id, nextDetail.id)
+        } else {
+          clearActiveThreadId(selectedVault.vault_id)
+          setActiveConversationId(null)
+          setMessages([])
+        }
+      }
+    } catch (error) {
+      setChatStatus('error')
+      setChatError(error.message)
+    }
+  }
+
+  async function submitChatQuestion() {
     const submittedQuestion = question.trim()
     if (!submittedQuestion) {
       setChatStatus('error')
@@ -264,27 +399,56 @@ function App() {
 
     setChatStatus('loading')
     setChatError('')
-    const history = messages.map(({ role, content }) => ({ role, content }))
+    const history = activeConversationId
+      ? []
+      : messages.slice(-12).map(({ role, content }) => ({ role, content }))
     try {
-      const result = await chatWithRecall(selectedVault.vault_id, submittedQuestion, history)
-      setMessages((current) => {
-        const next = [
-          ...current,
-          { role: 'user', content: submittedQuestion },
-          { role: 'assistant', content: result.answer, citations: result.citations || [] },
-        ]
-        saveStoredMessages(selectedVault.vault_id, next)
-        return next
-      })
+      const result = await chatWithRecall(
+        selectedVault.vault_id,
+        submittedQuestion,
+        history,
+        activeConversationId,
+      )
+      const nextConversationId = result.conversation_id || activeConversationId
+      setMessages((current) => [
+        ...current,
+        { role: 'user', content: submittedQuestion },
+        { role: 'assistant', content: result.answer, citations: result.citations || [] },
+      ])
+      if (nextConversationId) {
+        setActiveConversationId(nextConversationId)
+        saveActiveThreadId(selectedVault.vault_id, nextConversationId)
+      }
       setQuestion('')
       setChatStatus('idle')
+
+      listConversations(selectedVault.vault_id)
+        .then((updatedList) => setConversations(updatedList))
+        .catch(() => {})
     } catch (error) {
       setChatStatus('error')
       setChatError(error.message)
     }
   }
 
+  function handleChatSubmit(event) {
+    event.preventDefault()
+    if (!busy) {
+      submitChatQuestion()
+    }
+  }
+
+  function handleQuestionKeyDown(event) {
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent?.isComposing) {
+      event.preventDefault()
+      if (isIndexed && !busy) {
+        submitChatQuestion()
+      }
+    }
+  }
+
   const tree = selectedVault ? buildVaultTree(selectedVault.entries) : []
+  const activeConversation = conversations.find((item) => item.id === activeConversationId) || null
 
   return (
     <main className="app-shell">
@@ -461,65 +625,190 @@ function App() {
               <div className="section-icon" aria-hidden="true">05</div>
               <div>
                 <p className="eyebrow">GROUNDED CONVERSATION</p>
-                <h2 id="chat-title">Chat with {selectedVault?.name || 'your vault'}</h2>
+                <h2 id="chat-title">
+                  {activeConversation ? activeConversation.title : `Chat with ${selectedVault?.name || 'your vault'}`}
+                </h2>
               </div>
             </div>
-            {messages.length > 0 && (
+            {selectedVault && (
               <button
                 className="button button-secondary button-compact"
                 type="button"
-                onClick={handleClearChat}
-                disabled={chatStatus === 'loading'}
+                onClick={handleNewChat}
+                disabled={busy || (!activeConversationId && messages.length === 0)}
               >
-                Clear chat
+                + New chat
               </button>
             )}
           </div>
           <p className="panel-copy">
-            Follow-up questions use this conversation and retrieve evidence from the selected
-            vault’s isolated index.
+            Follow-up questions stay in the active thread and persist locally across refreshes and server restarts.
           </p>
-          <div className="chat-transcript" aria-live="polite">
-            {messages.map((message, index) => (
-              <ChatTurn key={`${message.role}-${index}`} message={message} />
-            ))}
-            {messages.length === 0 && (
-              <p className="panel-note">
-                {isIndexed
-                  ? 'Ask a question to begin.'
-                  : 'Select and ingest a vault before asking a question.'}
-              </p>
-            )}
-            {chatStatus === 'loading' && (
-              <p className="feedback" role="status">Searching this vault and generating an answer…</p>
-            )}
-          </div>
-          <form className="chat-form" onSubmit={handleChatSubmit}>
-            <label className="visually-hidden" htmlFor="question">Your question</label>
-            <textarea
-              id="question"
-              className="question-input"
-              placeholder={isIndexed ? 'Ask a question or follow up…' : 'Select and ingest a vault first'}
-              rows="3"
-              value={question}
-              onChange={(event) => setQuestion(event.target.value)}
-              disabled={!isIndexed || busy}
-            />
-            <div className="chat-actions">
-              <span className="panel-note">Answers may send retrieved note context to Gemini.</span>
-              <button
-                className="button button-primary"
-                type="submit"
-                disabled={!isIndexed || busy}
-              >
-                {chatStatus === 'loading' ? 'Thinking…' : 'Send'}
-                {chatStatus !== 'loading' && <span aria-hidden="true">→</span>}
-              </button>
+
+          <div className="chat-workspace">
+            <aside className="thread-sidebar" aria-label="Saved conversations">
+              <div className="thread-sidebar-header">
+                <span className="eyebrow">CONVERSATIONS</span>
+                {selectedVault && (
+                  <span className="thread-count">{conversations.length}</span>
+                )}
+              </div>
+              {!selectedVault && (
+                <p className="panel-note">Select a vault to view its saved chats.</p>
+              )}
+              {selectedVault && conversationsLoading && conversations.length === 0 && (
+                <p className="panel-note">Loading conversations…</p>
+              )}
+              {selectedVault && !conversationsLoading && conversations.length === 0 && (
+                <p className="panel-note">No saved chats yet. Ask a question to start one.</p>
+              )}
+              {selectedVault && conversations.length > 0 && (
+                <ul className="thread-list">
+                  {conversations.map((conversation) => {
+                    const isActive = conversation.id === activeConversationId
+                    const isEditing = conversation.id === editingConversationId
+                    return (
+                      <li
+                        key={conversation.id}
+                        className={`thread-item ${isActive ? 'thread-item-active' : ''}`}
+                      >
+                        {isEditing ? (
+                          <form
+                            className="thread-rename-form"
+                            onSubmit={(event) => handleRenameSubmit(event, conversation.id)}
+                          >
+                            <input
+                              type="text"
+                              className="thread-rename-input"
+                              value={editingTitle}
+                              onChange={(event) => setEditingTitle(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Escape') {
+                                  handleCancelRename()
+                                }
+                              }}
+                              aria-label="Conversation title"
+                              autoFocus
+                            />
+                            <div className="thread-rename-actions">
+                              <button className="thread-action-btn" type="submit" title="Save title">
+                                ✓
+                              </button>
+                              <button
+                                className="thread-action-btn"
+                                type="button"
+                                onClick={handleCancelRename}
+                                title="Cancel rename"
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          </form>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="thread-select-btn"
+                              onClick={() => handleSelectConversation(conversation.id)}
+                              disabled={busy}
+                              title={conversation.title}
+                            >
+                              <span className="thread-title">{conversation.title}</span>
+                              <span className="thread-meta">
+                                {conversation.message_count}{' '}
+                                {conversation.message_count === 1 ? 'msg' : 'msgs'}
+                              </span>
+                            </button>
+                            <div className="thread-actions">
+                              <button
+                                type="button"
+                                className="thread-action-btn"
+                                onClick={() => handleStartRename(conversation)}
+                                disabled={busy}
+                                aria-label={`Rename ${conversation.title}`}
+                                title="Rename conversation"
+                              >
+                                ✎
+                              </button>
+                              <button
+                                type="button"
+                                className="thread-action-btn thread-delete-btn"
+                                onClick={() => handleDeleteConversation(conversation.id)}
+                                disabled={busy}
+                                aria-label={`Delete ${conversation.title}`}
+                                title="Delete conversation"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </aside>
+
+            <div className="chat-main">
+              <div className="chat-transcript" aria-live="polite">
+                {threadLoading ? (
+                  <p className="feedback" role="status">Loading conversation…</p>
+                ) : (
+                  <>
+                    {messages.map((message, index) => (
+                      <ChatTurn key={message.id || `${message.role}-${index}`} message={message} />
+                    ))}
+                    {messages.length === 0 && (
+                      <p className="panel-note">
+                        {isIndexed
+                          ? 'Ask a question to begin.'
+                          : 'Select and ingest a vault before asking a question.'}
+                      </p>
+                    )}
+                    {chatStatus === 'loading' && (
+                      <p className="feedback" role="status">Searching this vault and generating an answer…</p>
+                    )}
+                    <div ref={transcriptEndRef} />
+                  </>
+                )}
+              </div>
+
+              <form className="chat-form" onSubmit={handleChatSubmit}>
+                <label className="visually-hidden" htmlFor="question">Your question</label>
+                <textarea
+                  id="question"
+                  className="question-input"
+                  placeholder={
+                    isIndexed
+                      ? 'Ask a question… (Enter to send, Shift+Enter for new line)'
+                      : 'Select and ingest a vault first'
+                  }
+                  rows="3"
+                  value={question}
+                  onChange={(event) => setQuestion(event.target.value)}
+                  onKeyDown={handleQuestionKeyDown}
+                  disabled={!isIndexed || busy}
+                />
+                <div className="chat-actions">
+                  <span className="panel-note">
+                    Enter to send · Shift+Enter for new line · Context sent to Gemini.
+                  </span>
+                  <button
+                    className="button button-primary"
+                    type="submit"
+                    disabled={!isIndexed || busy}
+                  >
+                    {chatStatus === 'loading' ? 'Thinking…' : 'Send'}
+                    {chatStatus !== 'loading' && <span aria-hidden="true">→</span>}
+                  </button>
+                </div>
+              </form>
+              {chatStatus === 'error' && (
+                <p className="feedback feedback-error" role="alert">{chatError}</p>
+              )}
             </div>
-          </form>
-          {chatStatus === 'error' && (
-            <p className="feedback feedback-error" role="alert">{chatError}</p>
-          )}
+          </div>
         </article>
       </section>
 

@@ -31,6 +31,24 @@ def get_chat_model(api_key: str | None = None) -> BaseChatModel:
     )
 
 
+def extract_response_text(response: object) -> str:
+    """Extract clean text from a LangChain chat model response payload."""
+    content = getattr(response, "content", response)
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and "text" in part:
+                parts.append(str(part["text"]))
+        text = "".join(parts)
+    else:
+        text = str(content)
+    return text.strip()
+
+
 def generate_answer(
     prompt: str,
     model: BaseChatModel | None = None,
@@ -61,20 +79,7 @@ def generate_answer(
             (perf_counter() - generation_started) * 1000,
         )
 
-    if isinstance(response.content, str):
-        answer = response.content
-    elif isinstance(response.content, list):
-        parts: list[str] = []
-        for part in response.content:
-            if isinstance(part, str):
-                parts.append(part)
-            elif isinstance(part, dict) and "text" in part:
-                parts.append(str(part["text"]))
-        answer = "".join(parts)
-    else:
-        answer = str(response.content)
-
-    clean_answer = answer.strip()
+    clean_answer = extract_response_text(response)
     if not clean_answer:
         raise ValueError("Chat model returned an empty response.")
     return clean_answer

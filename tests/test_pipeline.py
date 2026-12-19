@@ -1,6 +1,7 @@
 """Fixture-backed API flow using in-memory Qdrant and deterministic embeddings."""
 
 from unittest.mock import patch
+from uuid import UUID
 
 from fastapi.testclient import TestClient
 from qdrant_client import QdrantClient
@@ -80,9 +81,9 @@ def test_fixture_ingest_search_and_chat_flow(
             },
         )
         assert unsupported_response.status_code == 200
-        assert unsupported_response.json() == {
-            "answer": "I don't have enough information to answer that.",
-            "citations": [],
-        }
+        unsupported_data = unsupported_response.json()
+        assert unsupported_data["answer"] == "I don't have enough information to answer that."
+        assert unsupported_data["citations"] == []
+        assert UUID(unsupported_data["conversation_id"])
 
     assert generate.call_count == 1

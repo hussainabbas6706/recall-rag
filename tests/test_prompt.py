@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.models import Chunk, SearchResult
+from app.models import ChatMessage, Chunk, SearchResult
 from app.prompt import build_rag_prompt
 
 
@@ -103,3 +103,18 @@ def test_prompt_sorts_chunks_sequentially_per_document() -> None:
     assert "[1] notes/doc_a.md" in prompt
     assert "[2] notes/doc_a.md" in prompt
     assert "[3] notes/doc_b.md" in prompt
+
+
+def test_prompt_includes_conversation_summary_before_history() -> None:
+    results = [_make_result("notes/a.md", ["A"], "Deadline is Friday.")]
+    prompt = build_rag_prompt(
+        "What about Monday?",
+        results,
+        history=[ChatMessage(role="user", content="Earlier question")],
+        conversation_summary="User discussed the Q4 launch timeline.",
+    )
+
+    assert "--- CONVERSATION SUMMARY ---" in prompt
+    assert "User discussed the Q4 launch timeline." in prompt
+    assert prompt.index("--- CONVERSATION SUMMARY ---") < prompt.index("--- CONVERSATION HISTORY ---")
+    assert prompt.index("--- CONVERSATION HISTORY ---") < prompt.index("--- QUESTION ---")

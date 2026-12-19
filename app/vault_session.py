@@ -40,6 +40,25 @@ class VaultSession:
             self._selected = selection
         return selection, entries
 
+    def restore(self, vault_id: UUID, path: Path) -> SelectedVault | None:
+        """Restore a persisted vault selection if it still exists and is safe."""
+        if path.is_symlink() or path.is_junction():
+            return None
+        try:
+            resolved_path = path.resolve(strict=True)
+        except OSError:
+            return None
+        if not resolved_path.is_dir():
+            return None
+        selection = SelectedVault(
+            vault_id=vault_id,
+            name=resolved_path.name or "Vault",
+            path=resolved_path,
+        )
+        with self._lock:
+            self._selected = selection
+        return selection
+
     def current(self) -> SelectedVault | None:
         with self._lock:
             return self._selected

@@ -1,7 +1,7 @@
 """Tests for the chat API data contract."""
 
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -45,6 +45,7 @@ def test_chat_response_serializes_answer_and_citations() -> None:
                 "heading_path": ["Recall", "MVP"],
             }
         ],
+        "conversation_id": None,
     }
 
 
@@ -128,10 +129,10 @@ def test_chat_endpoint_returns_fallback_without_generating_answer(selected_fixtu
         )
 
     assert response.status_code == 200
-    assert response.json() == {
-        "answer": "I don't have enough information to answer that.",
-        "citations": [],
-    }
+    data = response.json()
+    assert data["answer"] == "I don't have enough information to answer that."
+    assert data["citations"] == []
+    assert UUID(data["conversation_id"])
     generate.assert_not_called()
 
 
@@ -247,8 +248,8 @@ def test_chat_endpoint_returns_no_citations_when_llm_has_insufficient_context(se
         )
 
     assert response.status_code == 200
-    assert response.json() == {
-        'answer': 'I don\'t have enough information to answer that.',
-        'citations': [],
-    }
+    data = response.json()
+    assert data['answer'] == 'I don\'t have enough information to answer that.'
+    assert data['citations'] == []
+    assert UUID(data['conversation_id'])
     generate.assert_called_once()

@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Never commit a personal Obsidian vault or local Qdrant data.
+# Never commit a personal Obsidian vault, local Qdrant data, or chat databases.
 vault/
 qdrant_storage/
+data/
