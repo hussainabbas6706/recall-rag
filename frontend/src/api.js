@@ -117,12 +117,21 @@ export function deleteConversation(vaultId, conversationId) {
   )
 }
 
-export function chatWithRecall(vaultId, query, history, conversationId = null) {
+export async function getModels({ signal } = {}) {
+  const data = await requestJson('/models', { signal })
+  if (!Array.isArray(data?.models)) {
+    throw new Error('The API returned an unexpected models response.')
+  }
+  return data
+}
+
+export function chatWithRecall(vaultId, query, history, conversationId = null, model = null) {
   return postJson('/chat', {
     vault_id: vaultId,
     query,
     history,
     ...(conversationId ? { conversation_id: conversationId } : {}),
+    ...(model ? { model } : {}),
   })
 }
 
@@ -144,7 +153,7 @@ export async function streamChatWithRecall(
   query,
   history,
   conversationId = null,
-  { onEvent, signal } = {},
+  { onEvent, signal, model } = {},
 ) {
   const response = await fetch(`${API_BASE_URL}/chat/stream`, {
     method: 'POST',
@@ -155,6 +164,7 @@ export async function streamChatWithRecall(
       query,
       history,
       ...(conversationId ? { conversation_id: conversationId } : {}),
+      ...(model ? { model } : {}),
     }),
   })
 

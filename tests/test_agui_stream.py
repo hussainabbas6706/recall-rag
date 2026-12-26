@@ -214,7 +214,12 @@ def test_chat_stream_mid_stream_error_emits_run_error_without_persisting(
 ) -> None:
     results = [_result("notes/a.md", ["A"], "Some note.")]
 
-    def failing_stream(_prompt: str):
+    def failing_stream(
+        _prompt: str,
+        model_name: str | None = None,
+        system_prompt: str | None = None,
+    ):
+        _ = (model_name, system_prompt)
         yield "Partial "
         raise RuntimeError("Gemini connection lost")
 

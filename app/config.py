@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     gemini_api_key: str | None = Field(default=None, repr=False)
+    groq_api_key: str | None = Field(default=None, repr=False)
     vault_path: Path = Path("tests/fixtures/vault")
     database_path: Path = Path("data/recall.db")
     qdrant_url: HttpUrl = "http://localhost:6333"

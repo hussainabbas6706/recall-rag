@@ -88,6 +88,23 @@ class ChatMessage(BaseModel):
     content: str = Field(min_length=1, max_length=20_000)
 
 
+class ModelOption(BaseModel):
+    """Selectable answer-generation model exposed to the UI."""
+
+    id: str
+    label: str
+    provider: Literal["gemini", "groq"]
+    configured: bool
+    is_default: bool = False
+
+
+class ModelListResponse(BaseModel):
+    """Available answer models and the backend default model ID."""
+
+    models: list[ModelOption]
+    default_model: str
+
+
 class ChatRequest(SearchRequest):
     """Input for generating an answer from retrieved vault chunks."""
 
@@ -95,6 +112,11 @@ class ChatRequest(SearchRequest):
     conversation_id: UUID | None = Field(
         default=None,
         description="Optional persistent conversation thread ID",
+    )
+    model: str | None = Field(
+        default=None,
+        max_length=120,
+        description="Optional answer model ID from GET /models",
     )
 
 

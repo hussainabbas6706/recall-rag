@@ -32,7 +32,12 @@ from app.context import (
     maybe_summarize_conversation,
     select_prompt_context,
 )
-from app.generator import generate_answer, stream_answer
+from app.generator import (
+    generate_answer,
+    list_available_models,
+    resolve_model_spec,
+    stream_answer,
+)
 from app.hybrid import get_bm25_index_for_collection, reciprocal_rank_fusion
 from app.indexing import index_vault_incrementally
 from app.ingest import list_vault_entries
@@ -50,6 +55,7 @@ from app.models import (
     HealthResponse,
     IngestRequest,
     IngestResponse,
+    ModelListResponse,
     SearchRequest,
     SearchResponse,
     SearchResult,
@@ -58,7 +64,7 @@ from app.models import (
 )
 from app.prompt import (
     INSUFFICIENT_CONTEXT_ANSWER,
-    build_rag_prompt,
+    build_rag_messages,
     sort_results_sequentially,
 )
 from app.reranker import rerank_search_results
@@ -155,6 +161,14 @@ def require_local_application(request: Request) -> None:
 def health() -> HealthResponse:
     """Confirm that the API process is running."""
     return HealthResponse()
+
+
+@app.get("/models", response_model=ModelListResponse)
+def get_models(request: Request) -> ModelListResponse:
+    """List selectable answer models and whether each provider key is configured."""
+    require_local_application(request)
+    models, default_model = list_available_models()
+    return ModelListResponse(models=models, default_model=default_model)
 
 
 @app.get("/vault", response_model=VaultResponse)
@@ -760,7 +774,7 @@ def chat_with_vault(
         )
 
     prompt_started = perf_counter()
-    prompt = build_rag_prompt(
+    system_prompt, prompt = build_rag_messages(
         payload.query,
         retrieved.ordered_results,
         history=history,
@@ -777,11 +791,21 @@ def chat_with_vault(
         retrieved.rerank_ms,
         prompt_ms,
         len(retrieved.ordered_results),
-        len(prompt),
+        len(system_prompt) + len(prompt),
     )
 
+    if payload.model is not None:
+        try:
+            resolve_model_spec(payload.model)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
     try:
-        answer = generate_answer(prompt)
+        answer = generate_answer(
+            prompt,
+            model_name=payload.model,
+            system_prompt=system_prompt,
+        )
     except Exception as error:
         raise HTTPException(
             status_code=500,
@@ -819,6 +843,11 @@ def chat_with_vault_stream(
 ) -> StreamingResponse:
     """Stream retrieval progress, shared evidence state, and answer deltas as AG-UI SSE events."""
     require_local_application(request)
+    if payload.model is not None:
+        try:
+            resolve_model_spec(payload.model)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
     collection_name, existing_conversation, conversation_summary, history = _resolve_chat_context(
         payload
     )
@@ -879,7 +908,7 @@ def chat_with_vault_stream(
                 return
 
             prompt_started = perf_counter()
-            prompt = build_rag_prompt(
+            system_prompt, prompt = build_rag_messages(
                 payload.query,
                 retrieved.ordered_results,
                 history=history,
@@ -896,7 +925,7 @@ def chat_with_vault_stream(
                 retrieved.rerank_ms,
                 prompt_ms,
                 len(retrieved.ordered_results),
-                len(prompt),
+                len(system_prompt) + len(prompt),
             )
 
             citations = _build_citations(retrieved.ordered_results)
@@ -914,7 +943,11 @@ def chat_with_vault_stream(
             yield format_sse_event(step_started("generate"))
             yield format_sse_event(text_message_start(message_id=message_id))
             chunks: list[str] = []
-            for delta in stream_answer(prompt):
+            for delta in stream_answer(
+                prompt,
+                model_name=payload.model,
+                system_prompt=system_prompt,
+            ):
                 chunks.append(delta)
                 yield format_sse_event(text_message_content(message_id=message_id, delta=delta))
             yield format_sse_event(text_message_end(message_id=message_id))

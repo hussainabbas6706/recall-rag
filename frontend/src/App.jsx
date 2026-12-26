@@ -4,6 +4,7 @@ import {
   deleteConversation,
   getConversation,
   getHealth,
+  getModels,
   getVaultSelection,
   ingestVault,
   listConversations,
@@ -14,6 +15,25 @@ import {
 
 const ACTIVE_THREAD_PREFIX = 'recall.active_thread.v1:'
 const THEME_STORAGE_KEY = 'recall.theme.v1'
+const MODEL_STORAGE_KEY = 'recall.model.v1'
+
+function loadStoredModelId() {
+  try {
+    return window.localStorage.getItem(MODEL_STORAGE_KEY)
+  } catch {
+    return null
+  }
+}
+
+function saveStoredModelId(modelId) {
+  try {
+    if (modelId) {
+      window.localStorage.setItem(MODEL_STORAGE_KEY, modelId)
+    }
+  } catch {
+    // Ignore storage errors cleanly.
+  }
+}
 
 const STEP_LABELS = {
   contextualize: 'Resolving follow-up context…',
@@ -378,8 +398,40 @@ function App() {
   const [messages, setMessages] = useState([])
   const [evidenceDrawerOpen, setEvidenceDrawerOpen] = useState(false)
   const [selectedEvidence, setSelectedEvidence] = useState({ messageId: null, ref: null })
+  const [availableModels, setAvailableModels] = useState([])
+  const [selectedModel, setSelectedModel] = useState(loadStoredModelId)
   const transcriptEndRef = useRef(null)
   const streamAbortRef = useRef(null)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    getModels({ signal: controller.signal })
+      .then((data) => {
+        const models = data.models || []
+        setAvailableModels(models)
+        setSelectedModel((current) => {
+          const validCurrent = models.find((item) => item.id === current && item.configured)
+          if (validCurrent) {
+            return validCurrent.id
+          }
+          const defaultConfigured = models.find(
+            (item) => item.id === data.default_model && item.configured,
+          )
+          const firstConfigured = models.find((item) => item.configured)
+          const chosen = defaultConfigured?.id || firstConfigured?.id || data.default_model || ''
+          if (chosen) {
+            saveStoredModelId(chosen)
+          }
+          return chosen
+        })
+      })
+      .catch((error) => {
+        if (error.name !== 'AbortError') {
+          setAvailableModels([])
+        }
+      })
+    return () => controller.abort()
+  }, [])
 
   useEffect(() => {
     const root = document.documentElement
@@ -709,6 +761,7 @@ function App() {
         activeConversationId,
         {
           signal: controller.signal,
+          model: selectedModel || null,
           onEvent: (event) => {
             if (event.type === 'RUN_STARTED') {
               streamedThreadId = event.threadId || streamedThreadId
@@ -1236,9 +1289,37 @@ function App() {
                     disabled={!isIndexed || (busy && !isStreaming)}
                   />
                   <div className="composer-actions">
-                    <span className="composer-hint">
-                      Hybrid BM25 + Dense · Local embeddings · Context sent to Gemini
-                    </span>
+                    <div className="composer-meta-left">
+                      {availableModels.length > 0 && (
+                        <label className="model-picker">
+                          <span className="visually-hidden">Answer model</span>
+                          <select
+                            className="model-select"
+                            value={selectedModel || ''}
+                            onChange={(event) => {
+                              const nextModel = event.target.value
+                              setSelectedModel(nextModel)
+                              saveStoredModelId(nextModel)
+                            }}
+                            disabled={isStreaming}
+                            title="Select answer generation model"
+                          >
+                            {availableModels.map((item) => (
+                              <option
+                                key={item.id}
+                                value={item.id}
+                                disabled={!item.configured}
+                              >
+                                {item.label}{item.configured ? '' : ' (add key)'}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )}
+                      <span className="composer-hint">
+                        Hybrid BM25 + Dense · Local embeddings
+                      </span>
+                    </div>
                     <button
                       type="submit"
                       className={`send-circle-btn ${isStreaming ? 'send-circle-stop' : ''}`}

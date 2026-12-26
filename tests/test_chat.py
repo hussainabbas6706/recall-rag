@@ -210,7 +210,9 @@ def test_chat_endpoint_uses_selected_vault_collection_and_history(selected_fixtu
         collection_name_for_vault(selected_fixture_vault.path)
     )
     assert "What does the note say about Recall?" in search.call_args.kwargs["query"]
-    assert "--- CONVERSATION HISTORY ---" in generate.call_args.args[0]
+    assert "<conversation_history>" in generate.call_args.args[0]
+    assert "SECURITY AND TRUST BOUNDARIES" in generate.call_args.kwargs["system_prompt"]
+    assert "SECURITY AND TRUST BOUNDARIES" not in generate.call_args.args[0]
     assert response.json()["citations"][0]["source_path"] == "notes/a.md"
 
 
