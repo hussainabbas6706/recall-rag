@@ -125,3 +125,80 @@ export function chatWithRecall(vaultId, query, history, conversationId = null) {
     ...(conversationId ? { conversation_id: conversationId } : {}),
   })
 }
+
+function parseSseBlock(block) {
+  const events = []
+  for (const line of block.split('\n')) {
+    if (line.startsWith('data: ')) {
+      const payload = line.slice(6).trim()
+      if (payload) {
+        events.push(JSON.parse(payload))
+      }
+    }
+  }
+  return events
+}
+
+export async function streamChatWithRecall(
+  vaultId,
+  query,
+  history,
+  conversationId = null,
+  { onEvent, signal } = {},
+) {
+  const response = await fetch(`${API_BASE_URL}/chat/stream`, {
+    method: 'POST',
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      vault_id: vaultId,
+      query,
+      history,
+      ...(conversationId ? { conversation_id: conversationId } : {}),
+    }),
+  })
+
+  if (!response.ok) {
+    const data = await readJsonResponse(response)
+    throw new Error(formatErrorDetail(data, response.status))
+  }
+
+  if (!response.body) {
+    throw new Error('Streaming is not supported by this browser response.')
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+
+  const dispatchBlock = (block) => {
+    for (const event of parseSseBlock(block)) {
+      onEvent?.(event)
+      if (event.type === 'RUN_ERROR') {
+        throw new Error(event.message || 'Streaming request failed.')
+      }
+    }
+  }
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) {
+      break
+    }
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+    let boundary = buffer.indexOf('\n\n')
+    while (boundary !== -1) {
+      const block = buffer.slice(0, boundary)
+      buffer = buffer.slice(boundary + 2)
+      if (block.trim()) {
+        dispatchBlock(block)
+      }
+      boundary = buffer.indexOf('\n\n')
+    }
+  }
+
+  buffer += decoder.decode().replace(/\r\n/g, '\n')
+  if (buffer.trim()) {
+    dispatchBlock(buffer)
+  }
+}

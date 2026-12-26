@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import './App.css'
 import {
-  API_BASE_URL,
-  chatWithRecall,
   deleteConversation,
   getConversation,
   getHealth,
@@ -11,9 +9,24 @@ import {
   listConversations,
   renameConversation,
   selectVaultFolder,
+  streamChatWithRecall,
 } from './api.js'
 
 const ACTIVE_THREAD_PREFIX = 'recall.active_thread.v1:'
+const THEME_STORAGE_KEY = 'recall.theme.v1'
+
+const STEP_LABELS = {
+  contextualize: 'Resolving follow-up context…',
+  retrieve: 'Searching your vault…',
+  rerank: 'Reranking top passages…',
+  generate: 'Writing grounded answer…',
+}
+
+const ROUTE_LABELS = {
+  hybrid: 'Hybrid',
+  vector: 'Dense',
+  scoped: 'Scoped',
+}
 
 function loadActiveThreadId(vaultId) {
   if (!vaultId) {
@@ -48,6 +61,15 @@ function clearActiveThreadId(vaultId) {
   }
 }
 
+function loadInitialTheme() {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY)
+    return saved === 'light' ? 'light' : 'dark'
+  } catch {
+    return 'dark'
+  }
+}
+
 function buildVaultTree(entries) {
   const root = { children: [] }
   for (const entry of entries) {
@@ -71,6 +93,25 @@ function buildVaultTree(entries) {
   return root.children
 }
 
+function getFileBasename(sourcePath) {
+  const parts = sourcePath.split('/')
+  return parts[parts.length - 1] || sourcePath
+}
+
+function getEvidenceForMessage(message) {
+  const evidence = message?.metadata?.evidence || []
+  if (evidence.length > 0) {
+    return evidence
+  }
+  return (message?.citations || []).map((citation) => ({
+    reference: citation.reference,
+    source_path: citation.source_path,
+    heading_path: citation.heading_path || [],
+    score: null,
+    excerpt: '',
+  }))
+}
+
 function VaultTreeNodes({ nodes }) {
   return (
     <ul className="vault-tree">
@@ -92,43 +133,125 @@ function VaultTreeNodes({ nodes }) {
   )
 }
 
-function ChatTurn({ message }) {
-  const isUser = message.role === 'user'
-  return (
-    <article className={`chat-turn ${isUser ? 'chat-turn-user' : 'chat-turn-assistant'}`}>
-      <div className="chat-turn-header">
-        <p className="eyebrow">{isUser ? 'YOU' : 'RECALL'}</p>
-        {!isUser && message.citations?.length > 0 && (
-          <span className="grounded-badge">
-            ✓ {message.citations.length} {message.citations.length === 1 ? 'source' : 'sources'} cited
-          </span>
-        )}
+function renderAnswerContent(content, citations, messageId, onInspectCitation) {
+  if (!content) {
+    return null
+  }
+  const validRefs = new Set((citations || []).map((citation) => citation.reference))
+  if (validRefs.size === 0) {
+    return content
+  }
+
+  return content.split(/(\[\d+\])/g).map((part, index) => {
+    const match = part.match(/^\[(\d+)\]$/)
+    if (!match) {
+      return part
+    }
+    const refNumber = Number(match[1])
+    if (!validRefs.has(refNumber)) {
+      return part
+    }
+    return (
+      <button
+        key={`${messageId}-ref-${refNumber}-${index}`}
+        type="button"
+        className="inline-citation-chip"
+        onClick={() => onInspectCitation(messageId, refNumber)}
+        title={`Inspect source [${refNumber}]`}
+      >
+        {refNumber}
+      </button>
+    )
+  })
+}
+
+function ChatTurn({
+  message,
+  previousUserQuery,
+  activeStep,
+  isEvidenceSelected,
+  focusedRef,
+  onInspectCitation,
+}) {
+  if (message.role === 'user') {
+    return (
+      <div className="turn-user-row">
+        <div className="user-pill">{message.content}</div>
       </div>
-      <p className={isUser ? 'chat-question-text' : 'answer-text'}>{message.content}</p>
-      {!isUser && (
-        <div className="citations">
-          <h3>Sources & Evidence</h3>
-          {message.citations?.length > 0 ? (
-            <ol className="citation-list">
-              {message.citations.map((citation) => (
-                <li key={`${citation.reference}-${citation.source_path}-${citation.heading_path.join('/')}`}>
-                  <span className="citation-reference">[{citation.reference}]</span>
-                  <a
-                    className="citation-link"
-                    href={`#vault-file-${encodeURIComponent(citation.source_path)}`}
+    )
+  }
+
+  const citations = message.citations || []
+  const route = message.metadata?.route || null
+  const retrievalQuery = message.metadata?.retrieval_query || null
+  const showRewrittenQuery =
+    retrievalQuery
+    && previousUserQuery
+    && retrievalQuery.trim().toLowerCase() !== previousUserQuery.trim().toLowerCase()
+  const stepLabel = message.streaming
+    ? STEP_LABELS[activeStep] || (message.content ? 'Writing grounded answer…' : 'Starting…')
+    : null
+
+  return (
+    <article className="turn-assistant">
+      {message.streaming && (
+        <div className="stream-status-line" role="status" aria-live="polite">
+          <span className="stream-pulse" aria-hidden="true" />
+          <span>{stepLabel}</span>
+        </div>
+      )}
+
+      {showRewrittenQuery && (
+        <p className="rewritten-query-note" title="Standalone query used for retrieval">
+          Searched: <span>“{retrievalQuery}”</span>
+        </p>
+      )}
+
+      {(message.content || !message.streaming) && (
+        <div className="assistant-prose">
+          {renderAnswerContent(message.content, citations, message.id, onInspectCitation)}
+          {message.streaming && message.content && (
+            <span className="stream-cursor" aria-hidden="true" />
+          )}
+        </div>
+      )}
+
+      {!message.streaming && (
+        <div className="assistant-footer">
+          {citations.length > 0 ? (
+            <div className="source-chip-row">
+              {citations.map((citation) => {
+                const isSelected = isEvidenceSelected && focusedRef === citation.reference
+                const heading =
+                  citation.heading_path?.length > 0
+                    ? citation.heading_path[citation.heading_path.length - 1]
+                    : null
+                return (
+                  <button
+                    key={`${message.id}-chip-${citation.reference}`}
+                    type="button"
+                    className={`source-chip ${isSelected ? 'source-chip-active' : ''}`}
+                    onClick={() => onInspectCitation(message.id, citation.reference)}
+                    title={`${citation.source_path}${heading ? ` › ${heading}` : ''}`}
                   >
-                    <span className="citation-path">{citation.source_path}</span>
-                    <span className="citation-heading">
-                      {citation.heading_path.length > 0
-                        ? citation.heading_path.join(' › ')
-                        : '(root section)'}
-                    </span>
-                  </a>
-                </li>
-              ))}
-            </ol>
+                    <span className="source-chip-ref">[{citation.reference}]</span>
+                    <span className="source-chip-name">{getFileBasename(citation.source_path)}</span>
+                    {heading && <span className="source-chip-heading">› {heading}</span>}
+                  </button>
+                )
+              })}
+            </div>
           ) : (
-            <p className="panel-note">No source citations were returned for this answer.</p>
+            <span className="meta-muted">No vault sources cited</span>
+          )}
+
+          {route && (
+            <span className="route-meta">
+              {ROUTE_LABELS[route] || route}
+              {citations.length > 0
+                ? ` · ${citations.length} ${citations.length === 1 ? 'source' : 'sources'}`
+                : ''}
+            </span>
           )}
         </div>
       )}
@@ -136,7 +259,106 @@ function ChatTurn({ message }) {
   )
 }
 
+function EvidenceDrawer({
+  open,
+  message,
+  focusedRef,
+  onSelectRef,
+  onClose,
+}) {
+  const cardRefs = useRef({})
+
+  useEffect(() => {
+    if (open && focusedRef != null && cardRefs.current[focusedRef]) {
+      cardRefs.current[focusedRef].scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    }
+  }, [open, focusedRef, message?.id])
+
+  if (!open) {
+    return null
+  }
+
+  const evidenceItems = message ? getEvidenceForMessage(message) : []
+  const route = message?.metadata?.route || null
+  const retrievalQuery = message?.metadata?.retrieval_query || null
+
+  return (
+    <aside className="evidence-drawer" aria-label="Sources and evidence">
+      <div className="drawer-header">
+        <div className="drawer-title-group">
+          <h2>Evidence ({evidenceItems.length})</h2>
+          {route && <span className="route-badge">{ROUTE_LABELS[route] || route}</span>}
+        </div>
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={onClose}
+          aria-label="Close evidence drawer"
+          title="Close"
+        >
+          ×
+        </button>
+      </div>
+
+      {retrievalQuery && (
+        <div className="drawer-query-box">
+          <span className="eyebrow">RETRIEVAL QUERY</span>
+          <p>{retrievalQuery}</p>
+        </div>
+      )}
+
+      <div className="drawer-body">
+        {evidenceItems.length === 0 ? (
+          <p className="empty-hint">
+            Select a cited answer or click any <code>[1]</code> badge to inspect matching note
+            excerpts.
+          </p>
+        ) : (
+          evidenceItems.map((item) => {
+            const isFocused = focusedRef === item.reference
+            return (
+              <div
+                key={`evidence-${item.reference}-${item.source_path}`}
+                ref={(node) => {
+                  if (node) {
+                    cardRefs.current[item.reference] = node
+                  }
+                }}
+                className={`evidence-card ${isFocused ? 'evidence-card-active' : ''}`}
+                onClick={() => onSelectRef(item.reference)}
+              >
+                <div className="evidence-card-top">
+                  <span className="evidence-ref">[{item.reference}]</span>
+                  {item.score !== null && item.score !== undefined && (
+                    <span className="score-pill">{Number(item.score).toFixed(2)}</span>
+                  )}
+                </div>
+                <div className="evidence-source-path">{item.source_path}</div>
+                <div className="evidence-heading-path">
+                  {item.heading_path?.length > 0 ? item.heading_path.join(' › ') : '(root section)'}
+                </div>
+                {item.excerpt ? (
+                  <blockquote className="evidence-excerpt">{item.excerpt}</blockquote>
+                ) : (
+                  <p className="evidence-no-excerpt">
+                    Saved before excerpt capture; new answers include full snippet previews.
+                  </p>
+                )}
+              </div>
+            )
+          })
+        )}
+      </div>
+    </aside>
+  )
+}
+
 function App() {
+  const [theme, setTheme] = useState(loadInitialTheme)
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth > 900 : true,
+  )
+  const [vaultFilesOpen, setVaultFilesOpen] = useState(false)
   const [health, setHealth] = useState({ status: 'checking', error: '' })
   const [healthCheckId, setHealthCheckId] = useState(0)
   const [vault, setVault] = useState({ status: 'checking', selection: null, error: '' })
@@ -151,9 +373,27 @@ function App() {
   const [editingTitle, setEditingTitle] = useState('')
   const [question, setQuestion] = useState('')
   const [chatStatus, setChatStatus] = useState('idle')
+  const [activeStep, setActiveStep] = useState(null)
   const [chatError, setChatError] = useState('')
   const [messages, setMessages] = useState([])
+  const [evidenceDrawerOpen, setEvidenceDrawerOpen] = useState(false)
+  const [selectedEvidence, setSelectedEvidence] = useState({ messageId: null, ref: null })
   const transcriptEndRef = useRef(null)
+  const streamAbortRef = useRef(null)
+
+  useEffect(() => {
+    const root = document.documentElement
+    if (theme === 'light') {
+      root.setAttribute('data-theme', 'light')
+    } else {
+      root.removeAttribute('data-theme')
+    }
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme)
+    } catch {
+      // Ignore storage errors cleanly.
+    }
+  }, [theme])
 
   async function syncVaultConversations(vaultId, { signal, preferredId } = {}) {
     if (!vaultId) {
@@ -181,9 +421,11 @@ function App() {
       if (signal?.aborted) {
         return
       }
+      const loadedMessages = detail.messages || []
       setActiveConversationId(detail.id)
-      setMessages(detail.messages || [])
+      setMessages(loadedMessages)
       saveActiveThreadId(vaultId, detail.id)
+      selectLatestCitedMessage(loadedMessages)
     } catch (error) {
       if (error.name !== 'AbortError') {
         setChatError(error.message)
@@ -192,6 +434,20 @@ function App() {
       if (!signal?.aborted) {
         setConversationsLoading(false)
       }
+    }
+  }
+
+  function selectLatestCitedMessage(msgList) {
+    const latestWithCitations = [...(msgList || [])]
+      .reverse()
+      .find((msg) => msg.role === 'assistant' && msg.citations?.length > 0)
+    if (latestWithCitations) {
+      setSelectedEvidence({
+        messageId: latestWithCitations.id,
+        ref: latestWithCitations.citations[0].reference,
+      })
+    } else {
+      setSelectedEvidence({ messageId: null, ref: null })
     }
   }
 
@@ -232,20 +488,16 @@ function App() {
 
   useEffect(() => {
     if (messages.length > 0) {
-      transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
     }
   }, [messages.length, chatStatus])
 
-  const statusMessage = {
-    checking: 'Checking Recall API…',
-    connected: `Connected to ${health.service || 'Recall API'}`,
-    unavailable: 'Recall API is unavailable',
-  }[health.status]
   const selectedVault = vault.selection
   const isIndexed =
     (ingestion.status === 'success' && ingestion.vaultId === selectedVault?.vault_id)
     || Boolean(selectedVault?.is_indexed)
-  const busy = selectingVault || ingestion.status === 'loading' || chatStatus === 'loading' || threadLoading
+  const isStreaming = chatStatus === 'streaming'
+  const busy = selectingVault || ingestion.status === 'loading' || isStreaming || threadLoading
 
   async function handleSelectVault() {
     setSelectingVault(true)
@@ -258,6 +510,7 @@ function App() {
       setVault({ status: 'connected', selection, error: '' })
       setIngestion({ status: 'idle', vaultId: null, result: null, error: '' })
       setEditingConversationId(null)
+      setEvidenceDrawerOpen(false)
       setQuestion('')
       setChatStatus('idle')
       setChatError('')
@@ -297,6 +550,8 @@ function App() {
     setActiveConversationId(null)
     setEditingConversationId(null)
     setMessages([])
+    setSelectedEvidence({ messageId: null, ref: null })
+    setEvidenceDrawerOpen(false)
     setChatStatus('idle')
     setChatError('')
   }
@@ -310,9 +565,11 @@ function App() {
     setEditingConversationId(null)
     try {
       const detail = await getConversation(selectedVault.vault_id, conversationId)
+      const loadedMessages = detail.messages || []
       setActiveConversationId(detail.id)
-      setMessages(detail.messages || [])
+      setMessages(loadedMessages)
       saveActiveThreadId(selectedVault.vault_id, detail.id)
+      selectLatestCitedMessage(loadedMessages)
       setChatStatus('idle')
     } catch (error) {
       setChatStatus('error')
@@ -369,19 +626,32 @@ function App() {
       if (activeConversationId === conversationId) {
         if (remaining.length > 0) {
           const nextDetail = await getConversation(selectedVault.vault_id, remaining[0].id)
+          const nextMessages = nextDetail.messages || []
           setActiveConversationId(nextDetail.id)
-          setMessages(nextDetail.messages || [])
+          setMessages(nextMessages)
           saveActiveThreadId(selectedVault.vault_id, nextDetail.id)
+          selectLatestCitedMessage(nextMessages)
         } else {
           clearActiveThreadId(selectedVault.vault_id)
           setActiveConversationId(null)
           setMessages([])
+          setSelectedEvidence({ messageId: null, ref: null })
+          setEvidenceDrawerOpen(false)
         }
       }
     } catch (error) {
       setChatStatus('error')
       setChatError(error.message)
     }
+  }
+
+  function handleInspectCitation(messageId, refNumber) {
+    setSelectedEvidence({ messageId, ref: refNumber })
+    setEvidenceDrawerOpen(true)
+  }
+
+  function handleStopStream() {
+    streamAbortRef.current?.abort()
   }
 
   async function submitChatQuestion() {
@@ -397,42 +667,131 @@ function App() {
       return
     }
 
-    setChatStatus('loading')
-    setChatError('')
+    const controller = new AbortController()
+    streamAbortRef.current = controller
+
+    const userMsgId = `local-user-${Date.now()}`
+    const assistantMsgId = `local-assistant-${Date.now()}`
     const history = activeConversationId
       ? []
       : messages.slice(-12).map(({ role, content }) => ({ role, content }))
+
+    setChatStatus('streaming')
+    setActiveStep('contextualize')
+    setChatError('')
+    setQuestion('')
+    setMessages((current) => [
+      ...current,
+      { id: userMsgId, role: 'user', content: submittedQuestion },
+      {
+        id: assistantMsgId,
+        role: 'assistant',
+        content: '',
+        citations: [],
+        metadata: null,
+        streaming: true,
+      },
+    ])
+
+    let streamedThreadId = activeConversationId
+
+    const updateAssistantMessage = (updater) => {
+      setMessages((current) =>
+        current.map((msg) => (msg.id === assistantMsgId ? updater(msg) : msg)),
+      )
+    }
+
     try {
-      const result = await chatWithRecall(
+      await streamChatWithRecall(
         selectedVault.vault_id,
         submittedQuestion,
         history,
         activeConversationId,
+        {
+          signal: controller.signal,
+          onEvent: (event) => {
+            if (event.type === 'RUN_STARTED') {
+              streamedThreadId = event.threadId || streamedThreadId
+            } else if (event.type === 'STEP_STARTED') {
+              setActiveStep(event.stepName)
+            } else if (event.type === 'STATE_SNAPSHOT') {
+              const snap = event.snapshot || {}
+              const citations = snap.citations || []
+              const metadata = {
+                route: snap.route || null,
+                retrieval_query: snap.retrievalQuery || null,
+                evidence: snap.evidence || [],
+              }
+              updateAssistantMessage((msg) => ({
+                ...msg,
+                citations,
+                metadata,
+              }))
+              if (citations.length > 0) {
+                setSelectedEvidence({
+                  messageId: assistantMsgId,
+                  ref: citations[0].reference,
+                })
+              }
+            } else if (event.type === 'TEXT_MESSAGE_CONTENT') {
+              const delta = event.delta || ''
+              if (delta) {
+                updateAssistantMessage((msg) => ({
+                  ...msg,
+                  content: `${msg.content}${delta}`,
+                }))
+              }
+            } else if (event.type === 'RUN_FINISHED') {
+              updateAssistantMessage((msg) => ({
+                ...msg,
+                streaming: false,
+              }))
+            }
+          },
+        },
       )
-      const nextConversationId = result.conversation_id || activeConversationId
-      setMessages((current) => [
-        ...current,
-        { role: 'user', content: submittedQuestion },
-        { role: 'assistant', content: result.answer, citations: result.citations || [] },
-      ])
-      if (nextConversationId) {
-        setActiveConversationId(nextConversationId)
-        saveActiveThreadId(selectedVault.vault_id, nextConversationId)
+
+      updateAssistantMessage((msg) => ({ ...msg, streaming: false }))
+      if (streamedThreadId) {
+        setActiveConversationId(streamedThreadId)
+        saveActiveThreadId(selectedVault.vault_id, streamedThreadId)
       }
-      setQuestion('')
       setChatStatus('idle')
+      setActiveStep(null)
 
       listConversations(selectedVault.vault_id)
         .then((updatedList) => setConversations(updatedList))
         .catch(() => {})
     } catch (error) {
+      setActiveStep(null)
+      if (error.name === 'AbortError') {
+        setMessages((current) =>
+          current
+            .filter((msg) => !(msg.id === assistantMsgId && !msg.content.trim()))
+            .map((msg) =>
+              msg.id === assistantMsgId ? { ...msg, streaming: false } : msg,
+            ),
+        )
+        setChatStatus('idle')
+        return
+      }
+      setMessages((current) => current.filter((msg) => msg.id !== assistantMsgId))
+      setQuestion(submittedQuestion)
       setChatStatus('error')
       setChatError(error.message)
+    } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null
+      }
     }
   }
 
   function handleChatSubmit(event) {
     event.preventDefault()
+    if (isStreaming) {
+      handleStopStream()
+      return
+    }
     if (!busy) {
       submitChatQuestion()
     }
@@ -449,218 +808,57 @@ function App() {
 
   const tree = selectedVault ? buildVaultTree(selectedVault.entries) : []
   const activeConversation = conversations.find((item) => item.id === activeConversationId) || null
+  const evidenceMessage =
+    messages.find((msg) => msg.id === selectedEvidence.messageId)
+    || [...messages].reverse().find((msg) => msg.role === 'assistant' && msg.citations?.length > 0)
+    || null
+  const evidenceCount = evidenceMessage ? getEvidenceForMessage(evidenceMessage).length : 0
 
   return (
-    <main className="app-shell">
-      <header className="topbar">
-        <div className="topbar-left">
-          <a className="brand" href="/" aria-label="Recall home">
-            <span className="brand-mark" aria-hidden="true">R</span>
-            <span>recall</span>
-          </a>
-          <span className="version-tag">v1.0</span>
-        </div>
-        <div className="topbar-right">
-          <span className="pipeline-badge">
-            <span className="badge-dot" aria-hidden="true" />
-            Hybrid RAG (BM25 + Dense)
-          </span>
-          <span className="local-label">
-            <span className="local-dot" aria-hidden="true" />
-            Local workspace
-          </span>
-        </div>
-      </header>
-
-      <section className="welcome" aria-labelledby="welcome-title">
-        <p className="eyebrow">YOUR PERSONAL OBSIDIAN ASSISTANT</p>
-        <h1 id="welcome-title">Bring your notes back to mind.</h1>
-        <p className="welcome-copy">
-          Connect your local Markdown vault, index notes with Hybrid Search (BM25 + Dense Vectors),
-          and ask questions with cross-encoder reranked, verifiable citations.
-        </p>
-      </section>
-
-      <section className="workspace" aria-label="Recall workspace">
-        <article className="panel backend-panel" aria-labelledby="backend-title">
-          <div className="panel-heading">
-            <div className="section-icon" aria-hidden="true">01</div>
-            <div>
-              <p className="eyebrow">CONNECTION</p>
-              <h2 id="backend-title">Backend status</h2>
-            </div>
-          </div>
-          <div className={`status-row status-${health.status}`} role="status" aria-live="polite">
-            <span className="status-indicator" aria-hidden="true" />
-            <span>{statusMessage}</span>
-          </div>
-          {health.status === 'unavailable' && (
-            <p className="health-error">{health.error || 'Check that the backend is running.'}</p>
-          )}
-          <p className="panel-note">Recall API · <code>{API_BASE_URL}</code></p>
-          <button
-            className="button button-secondary health-retry"
-            type="button"
-            onClick={() => setHealthCheckId((current) => current + 1)}
-            disabled={health.status === 'checking'}
-          >
-            {health.status === 'checking' ? 'Checking…' : 'Check again'}
-          </button>
-        </article>
-
-        <article className="panel ingest-panel" aria-labelledby="vault-connect-title">
-          <div className="panel-heading">
-            <div className="section-icon" aria-hidden="true">02</div>
-            <div>
-              <p className="eyebrow">LOCAL VAULT</p>
-              <h2 id="vault-connect-title">Connect a vault</h2>
-            </div>
-          </div>
-          <p className="panel-copy">
-            Choose a folder using the operating system’s folder dialog. Recall reads Markdown
-            files from that folder; the source notes are never modified.
-          </p>
-          <button
-            className="button button-secondary"
-            type="button"
-            onClick={handleSelectVault}
-            disabled={busy || health.status !== 'connected'}
-          >
-            {selectingVault ? 'Choose a folder in the system dialog…' : 'Select Vault Folder'}
-          </button>
-          {selectedVault && (
-            <div className="vault-connection" role="status">
-              <span className="status-indicator" aria-hidden="true" />
-              <span><strong>{selectedVault.name}</strong> · {isIndexed ? 'Indexed' : 'Connected — not indexed'}</span>
-            </div>
-          )}
-          {vault.status === 'checking' && (
-            <p className="feedback" role="status">Checking for an active vault selection…</p>
-          )}
-          {selectionError && <p className="feedback feedback-error" role="alert">{selectionError}</p>}
-          {vault.status === 'error' && (
-            <p className="feedback feedback-error" role="alert">{vault.error}</p>
-          )}
-          <p className="panel-note">
-            Switching vaults starts a fresh isolated index; the previous Qdrant index is retained
-            but is no longer used for this chat.
-          </p>
-        </article>
-
-        <article className="panel ingest-panel" aria-labelledby="ingest-title">
-          <div className="panel-heading">
-            <div className="section-icon" aria-hidden="true">03</div>
-            <div>
-              <p className="eyebrow">INDEX SELECTED NOTES</p>
-              <h2 id="ingest-title">Vault ingestion</h2>
-            </div>
-          </div>
-          <p className="panel-copy">
-            Index Markdown files from {selectedVault ? selectedVault.name : 'the selected vault'}.
-            Chunk embeddings run locally on the CPU; the first run may download the model.
-          </p>
-          <button
-            className="button button-secondary"
-            type="button"
-            onClick={handleIngest}
-            disabled={!selectedVault || busy}
-          >
-            {ingestion.status === 'loading' ? 'Indexing vault…' : 'Ingest vault'}
-          </button>
-          {ingestion.status === 'error' && (
-            <p className="feedback feedback-error" role="alert">{ingestion.error}</p>
-          )}
-          {ingestion.status === 'success' && (
-            <div
-              className={`feedback ${
-                ingestion.result.status === 'partial' ? 'feedback-warning' : 'feedback-success'
-              }`}
-              role={ingestion.result.status === 'partial' ? 'alert' : 'status'}
+    <div className="app-layout">
+      {sidebarOpen && (
+        <aside className="sidebar" aria-label="Workspace navigation">
+          <div className="sidebar-top">
+            <a className="brand" href="/" aria-label="Recall home">
+              <span className="brand-mark" aria-hidden="true">R</span>
+              <span>recall</span>
+            </a>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setSidebarOpen(false)}
+              aria-label="Collapse sidebar"
+              title="Collapse sidebar"
             >
-              <p>{ingestion.result.message}</p>
-              <p>
-                {ingestion.result.files_found} files discovered · {ingestion.result.files_indexed} new ·{' '}
-                {ingestion.result.files_updated} updated · {ingestion.result.files_unchanged} unchanged ·{' '}
-                {ingestion.result.files_deleted} deleted · {ingestion.result.chunks_indexed} chunks indexed
-              </p>
-              {ingestion.result.failures?.length > 0 && (
-                <ul className="ingestion-failures">
-                  {ingestion.result.failures.map((failure) => (
-                    <li key={`${failure.source_path}-${failure.reason}`}>
-                      <strong>{failure.source_path}:</strong> {failure.reason}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-        </article>
-
-        <article className="panel vault-panel" aria-labelledby="vault-title">
-          <div className="panel-heading">
-            <div className="section-icon" aria-hidden="true">04</div>
-            <div>
-              <p className="eyebrow">SELECTED VAULT</p>
-              <h2 id="vault-title">{selectedVault ? selectedVault.name : 'Vault files'}</h2>
-            </div>
+              ◧
+            </button>
           </div>
-          <p className="panel-copy">
-            {selectedVault
-              ? 'Folders and Markdown filenames only. Note contents are not returned by the listing.'
-              : 'Select a folder to view its Markdown files.'}
-          </p>
-          {selectedVault && tree.length === 0 && (
-            <p className="feedback" role="status">No folders or Markdown files were found.</p>
-          )}
-          {tree.length > 0 && (
-            <div className="vault-tree-container" aria-label="Selected vault file tree">
-              <VaultTreeNodes nodes={tree} />
-            </div>
-          )}
-        </article>
 
-        <article className="panel chat-panel" aria-labelledby="chat-title">
-          <div className="panel-heading-row">
-            <div className="panel-heading">
-              <div className="section-icon" aria-hidden="true">05</div>
-              <div>
-                <p className="eyebrow">GROUNDED CONVERSATION</p>
-                <h2 id="chat-title">
-                  {activeConversation ? activeConversation.title : `Chat with ${selectedVault?.name || 'your vault'}`}
-                </h2>
-              </div>
-            </div>
-            {selectedVault && (
-              <button
-                className="button button-secondary button-compact"
-                type="button"
-                onClick={handleNewChat}
-                disabled={busy || (!activeConversationId && messages.length === 0)}
-              >
-                + New chat
-              </button>
-            )}
-          </div>
-          <p className="panel-copy">
-            Follow-up questions stay in the active thread and persist locally across refreshes and server restarts.
-          </p>
+          <button
+            type="button"
+            className="new-chat-btn"
+            onClick={handleNewChat}
+            disabled={!selectedVault || busy || (!activeConversationId && messages.length === 0)}
+          >
+            <span>+</span>
+            <span>New chat</span>
+          </button>
 
-          <div className="chat-workspace">
-            <aside className="thread-sidebar" aria-label="Saved conversations">
-              <div className="thread-sidebar-header">
-                <span className="eyebrow">CONVERSATIONS</span>
-                {selectedVault && (
-                  <span className="thread-count">{conversations.length}</span>
-                )}
-              </div>
+          <div className="sidebar-section">
+            <div className="sidebar-section-header">
+              <span className="eyebrow">CONVERSATIONS</span>
+              {selectedVault && <span className="count-pill">{conversations.length}</span>}
+            </div>
+
+            <div className="thread-scroll">
               {!selectedVault && (
-                <p className="panel-note">Select a vault to view its saved chats.</p>
+                <p className="sidebar-note">Connect a vault to load saved chats.</p>
               )}
               {selectedVault && conversationsLoading && conversations.length === 0 && (
-                <p className="panel-note">Loading conversations…</p>
+                <p className="sidebar-note">Loading conversations…</p>
               )}
               {selectedVault && !conversationsLoading && conversations.length === 0 && (
-                <p className="panel-note">No saved chats yet. Ask a question to start one.</p>
+                <p className="sidebar-note">No saved chats yet.</p>
               )}
               {selectedVault && conversations.length > 0 && (
                 <ul className="thread-list">
@@ -690,19 +888,17 @@ function App() {
                               aria-label="Conversation title"
                               autoFocus
                             />
-                            <div className="thread-rename-actions">
-                              <button className="thread-action-btn" type="submit" title="Save title">
-                                ✓
-                              </button>
-                              <button
-                                className="thread-action-btn"
-                                type="button"
-                                onClick={handleCancelRename}
-                                title="Cancel rename"
-                              >
-                                ✕
-                              </button>
-                            </div>
+                            <button className="thread-action-btn" type="submit" title="Save">
+                              ✓
+                            </button>
+                            <button
+                              className="thread-action-btn"
+                              type="button"
+                              onClick={handleCancelRename}
+                              title="Cancel"
+                            >
+                              ✕
+                            </button>
                           </form>
                         ) : (
                           <>
@@ -726,7 +922,7 @@ function App() {
                                 onClick={() => handleStartRename(conversation)}
                                 disabled={busy}
                                 aria-label={`Rename ${conversation.title}`}
-                                title="Rename conversation"
+                                title="Rename"
                               >
                                 ✎
                               </button>
@@ -736,7 +932,7 @@ function App() {
                                 onClick={() => handleDeleteConversation(conversation.id)}
                                 disabled={busy}
                                 aria-label={`Delete ${conversation.title}`}
-                                title="Delete conversation"
+                                title="Delete"
                               >
                                 ×
                               </button>
@@ -748,81 +944,322 @@ function App() {
                   })}
                 </ul>
               )}
-            </aside>
-
-            <div className="chat-main">
-              <div className="chat-transcript" aria-live="polite">
-                {threadLoading ? (
-                  <p className="feedback" role="status">Loading conversation…</p>
-                ) : (
-                  <>
-                    {messages.map((message, index) => (
-                      <ChatTurn key={message.id || `${message.role}-${index}`} message={message} />
-                    ))}
-                    {messages.length === 0 && (
-                      <p className="panel-note">
-                        {isIndexed
-                          ? 'Ask a question to begin.'
-                          : 'Select and ingest a vault before asking a question.'}
-                      </p>
-                    )}
-                    {chatStatus === 'loading' && (
-                      <p className="feedback" role="status">Searching this vault and generating an answer…</p>
-                    )}
-                    <div ref={transcriptEndRef} />
-                  </>
-                )}
-              </div>
-
-              <form className="chat-form" onSubmit={handleChatSubmit}>
-                <label className="visually-hidden" htmlFor="question">Your question</label>
-                <textarea
-                  id="question"
-                  className="question-input"
-                  placeholder={
-                    isIndexed
-                      ? 'Ask a question… (Enter to send, Shift+Enter for new line)'
-                      : 'Select and ingest a vault first'
-                  }
-                  rows="3"
-                  value={question}
-                  onChange={(event) => setQuestion(event.target.value)}
-                  onKeyDown={handleQuestionKeyDown}
-                  disabled={!isIndexed || busy}
-                />
-                <div className="chat-actions">
-                  <span className="panel-note">
-                    Enter to send · Shift+Enter for new line · Context sent to Gemini.
-                  </span>
-                  <button
-                    className="button button-primary"
-                    type="submit"
-                    disabled={!isIndexed || busy}
-                  >
-                    {chatStatus === 'loading' ? 'Thinking…' : 'Send'}
-                    {chatStatus !== 'loading' && <span aria-hidden="true">→</span>}
-                  </button>
-                </div>
-              </form>
-              {chatStatus === 'error' && (
-                <p className="feedback feedback-error" role="alert">{chatError}</p>
-              )}
             </div>
           </div>
-        </article>
-      </section>
 
-      <footer className="footer">
-        <div className="footer-left">
-          <span>Recall v1.0 (Local Edition)</span>
-          <span className="footer-sep">·</span>
-          <span>BM25 + Dense Hybrid Search</span>
-          <span className="footer-sep">·</span>
-          <span>Cross-Encoder Reranking</span>
+          <div className="sidebar-vault">
+            <div className="sidebar-section-header">
+              <span className="eyebrow">VAULT</span>
+              {selectedVault && (
+                <button
+                  type="button"
+                  className="text-link-btn"
+                  onClick={() => setVaultFilesOpen((open) => !open)}
+                >
+                  {vaultFilesOpen ? 'Hide files' : 'Files'}
+                </button>
+              )}
+            </div>
+
+            {selectedVault ? (
+              <div className="vault-card">
+                <div className="vault-card-row">
+                  <div className="vault-name-group">
+                    <span
+                      className={`status-dot ${isIndexed ? 'status-dot-ok' : 'status-dot-warn'}`}
+                      aria-hidden="true"
+                    />
+                    <span className="vault-name" title={selectedVault.name}>
+                      {selectedVault.name}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    onClick={handleSelectVault}
+                    disabled={busy || health.status !== 'connected'}
+                  >
+                    {selectingVault ? '…' : 'Change'}
+                  </button>
+                </div>
+                <div className="vault-card-actions">
+                  <span className="vault-status-text">
+                    {isIndexed ? 'Indexed & ready' : 'Needs indexing'}
+                  </span>
+                  <button
+                    type="button"
+                    className="mini-btn mini-btn-accent"
+                    onClick={handleIngest}
+                    disabled={busy}
+                  >
+                    {ingestion.status === 'loading' ? 'Syncing…' : 'Sync'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="select-vault-btn"
+                onClick={handleSelectVault}
+                disabled={busy || health.status !== 'connected'}
+              >
+                {selectingVault ? 'Choosing folder…' : 'Select Vault Folder'}
+              </button>
+            )}
+
+            {selectionError && (
+              <p className="sidebar-feedback sidebar-feedback-error" role="alert">
+                {selectionError}
+              </p>
+            )}
+            {vault.status === 'error' && (
+              <p className="sidebar-feedback sidebar-feedback-error" role="alert">
+                {vault.error}
+              </p>
+            )}
+            {ingestion.status === 'error' && (
+              <p className="sidebar-feedback sidebar-feedback-error" role="alert">
+                {ingestion.error}
+              </p>
+            )}
+            {ingestion.status === 'success' && ingestion.result && (
+              <p
+                className={`sidebar-feedback ${
+                  ingestion.result.status === 'partial'
+                    ? 'sidebar-feedback-warn'
+                    : 'sidebar-feedback-ok'
+                }`}
+                role="status"
+              >
+                {ingestion.result.files_found} notes · {ingestion.result.chunks_indexed} chunks synced
+              </p>
+            )}
+
+            {vaultFilesOpen && selectedVault && (
+              <div className="vault-tree-container" aria-label="Selected vault file tree">
+                {tree.length > 0 ? (
+                  <VaultTreeNodes nodes={tree} />
+                ) : (
+                  <p className="sidebar-note">No Markdown files found.</p>
+                )}
+              </div>
+            )}
+          </div>
+        </aside>
+      )}
+
+      <div className="main-column">
+        <header className="topbar">
+          <div className="topbar-left">
+            {!sidebarOpen && (
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setSidebarOpen(true)}
+                aria-label="Open sidebar"
+                title="Open sidebar"
+              >
+                ◧
+              </button>
+            )}
+            <div className="topbar-status">
+              <span
+                className={`status-dot ${
+                  health.status === 'connected'
+                    ? isIndexed
+                      ? 'status-dot-ok'
+                      : 'status-dot-warn'
+                    : health.status === 'unavailable'
+                      ? 'status-dot-err'
+                      : 'status-dot-warn'
+                }`}
+                aria-hidden="true"
+              />
+              <span className="topbar-title">
+                {activeConversation
+                  ? activeConversation.title
+                  : selectedVault
+                    ? `${selectedVault.name} · ${isIndexed ? 'Indexed' : 'Not indexed'}`
+                    : 'Recall'}
+              </span>
+            </div>
+            {health.status === 'unavailable' && (
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => setHealthCheckId((c) => c + 1)}
+              >
+                Retry API
+              </button>
+            )}
+          </div>
+
+          <div className="topbar-right">
+            {selectedVault && isIndexed && (
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={handleIngest}
+                disabled={busy}
+                title="Re-index changed Markdown files"
+              >
+                {ingestion.status === 'loading' ? 'Syncing…' : 'Sync'}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`mini-btn ${evidenceDrawerOpen ? 'mini-btn-active' : ''}`}
+              onClick={() => setEvidenceDrawerOpen((open) => !open)}
+              disabled={evidenceCount === 0 && !evidenceDrawerOpen}
+            >
+              Evidence ({evidenceCount})
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setTheme((current) => (current === 'dark' ? 'light' : 'dark'))}
+              aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+              title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+            >
+              {theme === 'dark' ? '☀' : '☾'}
+            </button>
+          </div>
+        </header>
+
+        <div className="workspace-body">
+          <main className="chat-pane">
+            <div className="chat-scroll">
+              <div className="chat-column">
+                {health.status === 'unavailable' && (
+                  <div className="alert-banner" role="alert">
+                    <strong>Recall API is unavailable.</strong>{' '}
+                    {health.error || 'Start the FastAPI backend on port 8000.'}
+                  </div>
+                )}
+
+                {threadLoading ? (
+                  <div className="empty-state">
+                    <p className="empty-copy">Loading conversation…</p>
+                  </div>
+                ) : messages.length === 0 ? (
+                  <div className="empty-state">
+                    <p className="eyebrow">LOCAL OBSIDIAN RAG · HYBRID + RERANKING</p>
+                    <h1>Bring your notes back to mind.</h1>
+                    <p className="empty-copy">
+                      {!selectedVault
+                        ? 'Select a local Markdown vault folder to start searching and chatting with grounded citations.'
+                        : !isIndexed
+                          ? `“${selectedVault.name}” is connected. Index its notes once to unlock grounded chat.`
+                          : `Ask anything across “${selectedVault.name}” — exact keywords, concepts, or specific files and headings.`}
+                    </p>
+                    {(!selectedVault || !isIndexed) && (
+                      <div className="empty-actions">
+                        {!selectedVault ? (
+                          <button
+                            type="button"
+                            className="primary-cta"
+                            onClick={handleSelectVault}
+                            disabled={busy || health.status !== 'connected'}
+                          >
+                            {selectingVault ? 'Choosing folder…' : 'Select Vault Folder'}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="primary-cta"
+                            onClick={handleIngest}
+                            disabled={busy}
+                          >
+                            {ingestion.status === 'loading' ? 'Indexing vault…' : 'Index Vault Notes'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="messages-stack" aria-live="polite">
+                    {messages.map((message, index) => {
+                      const prevMsg = index > 0 ? messages[index - 1] : null
+                      return (
+                        <ChatTurn
+                          key={message.id || `${message.role}-${index}`}
+                          message={message}
+                          previousUserQuery={prevMsg?.role === 'user' ? prevMsg.content : null}
+                          activeStep={message.streaming ? activeStep : null}
+                          isEvidenceSelected={
+                            evidenceDrawerOpen && selectedEvidence.messageId === message.id
+                          }
+                          focusedRef={
+                            selectedEvidence.messageId === message.id
+                              ? selectedEvidence.ref
+                              : null
+                          }
+                          onInspectCitation={handleInspectCitation}
+                        />
+                      )
+                    })}
+                  </div>
+                )}
+                <div ref={transcriptEndRef} />
+              </div>
+            </div>
+
+            <div className="composer-region">
+              <div className="chat-column">
+                {chatStatus === 'error' && chatError && (
+                  <p className="composer-error" role="alert">
+                    {chatError}
+                  </p>
+                )}
+                <form className="composer-box" onSubmit={handleChatSubmit}>
+                  <label className="visually-hidden" htmlFor="question">
+                    Your question
+                  </label>
+                  <textarea
+                    id="question"
+                    className="composer-input"
+                    placeholder={
+                      isIndexed
+                        ? 'Ask your notes… (Enter to send, Shift+Enter for new line)'
+                        : 'Select and index a vault first'
+                    }
+                    rows="2"
+                    value={question}
+                    onChange={(event) => setQuestion(event.target.value)}
+                    onKeyDown={handleQuestionKeyDown}
+                    disabled={!isIndexed || (busy && !isStreaming)}
+                  />
+                  <div className="composer-actions">
+                    <span className="composer-hint">
+                      Hybrid BM25 + Dense · Local embeddings · Context sent to Gemini
+                    </span>
+                    <button
+                      type="submit"
+                      className={`send-circle-btn ${isStreaming ? 'send-circle-stop' : ''}`}
+                      disabled={!isStreaming && (!isIndexed || busy)}
+                      aria-label={isStreaming ? 'Stop generating' : 'Send question'}
+                      title={isStreaming ? 'Stop generating' : 'Send (Enter)'}
+                    >
+                      {isStreaming ? '■' : '↑'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </main>
+
+          <EvidenceDrawer
+            open={evidenceDrawerOpen}
+            message={evidenceMessage}
+            focusedRef={selectedEvidence.ref}
+            onSelectRef={(refNum) =>
+              setSelectedEvidence((current) => ({ ...current, ref: refNum }))
+            }
+            onClose={() => setEvidenceDrawerOpen(false)}
+          />
         </div>
-        <span>Private by design · Runs locally</span>
-      </footer>
-    </main>
+      </div>
+    </div>
   )
 }
 
