@@ -3,13 +3,13 @@
 import sqlite3
 from pathlib import Path
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.models import ChatCitation, Chunk, SearchResult
+from app.models import ChatCitation, ChatEvidenceItem, ChatMessageMetadata, Chunk, SearchResult
 from app.storage import (
     SqliteConversationStore,
     derive_conversation_title,
@@ -260,4 +260,68 @@ def test_chat_returns_json_500_when_persistence_fails(selected_fixture_vault) ->
 
     assert response.status_code == 500
     assert "Failed to save conversation" in response.json()["detail"]
+
+
+def test_sqlite_store_persists_message_metadata_and_migrates_legacy_db(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_migrate.db"
+    convo_id = str(uuid4())
+    msg_id = str(uuid4())
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            f"""
+            CREATE TABLE conversations (
+                id TEXT PRIMARY KEY,
+                collection_name TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                citations_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO conversations (id, collection_name, title, summary, created_at, updated_at)
+            VALUES ('{convo_id}', 'col_legacy', 'Legacy chat', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO messages (id, conversation_id, seq, role, content, citations_json, created_at)
+            VALUES ('{msg_id}', '{convo_id}', 1, 'assistant', 'Old reply', '[]', '2026-01-01T00:00:00Z');
+            """
+        )
+
+    store = SqliteConversationStore(db_path)
+    detail = store.get_conversation(UUID(convo_id), "col_legacy")
+    assert detail is not None
+    assert len(detail.messages) == 1
+    assert detail.messages[0].metadata is None
+
+    metadata = ChatMessageMetadata(
+        route="hybrid",
+        retrieval_query="expanded search query",
+        evidence=[
+            ChatEvidenceItem(
+                reference=1,
+                source_path="notes/a.md",
+                heading_path=["Section"],
+                score=0.8765,
+                excerpt="Snippet text from note.",
+            )
+        ],
+    )
+    store.add_message(
+        UUID(convo_id),
+        "col_legacy",
+        "assistant",
+        "New reply [1].",
+        [ChatCitation(reference=1, source_path="notes/a.md", heading_path=["Section"])],
+        metadata=metadata,
+    )
+
+    reloaded = SqliteConversationStore(db_path).get_conversation(UUID(convo_id), "col_legacy")
+    assert reloaded is not None
+    assert reloaded.messages[1].metadata == metadata
 

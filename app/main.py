@@ -13,6 +13,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Res
 from fastapi.responses import StreamingResponse
 
 from app.agui import (
+    build_evidence_items,
     build_evidence_snapshot,
     format_sse_event,
     run_error,
@@ -38,6 +39,7 @@ from app.ingest import list_vault_entries
 from app.models import (
     ChatCitation,
     ChatMessage,
+    ChatMessageMetadata,
     ChatRequest,
     ChatResponse,
     ConversationCreateRequest,
@@ -200,6 +202,7 @@ def _persist_chat_turn(
     query: str,
     answer: str,
     citations: list[ChatCitation],
+    metadata: ChatMessageMetadata | None = None,
     background_tasks: BackgroundTasks | None = None,
     new_conversation_id: UUID | None = None,
 ) -> ChatResponse:
@@ -221,7 +224,14 @@ def _persist_chat_turn(
                     title=derive_conversation_title(query),
                 )
         store.add_message(conversation_id, collection_name, "user", query)
-        store.add_message(conversation_id, collection_name, "assistant", answer, citations)
+        store.add_message(
+            conversation_id,
+            collection_name,
+            "assistant",
+            answer,
+            citations,
+            metadata=metadata,
+        )
     except Exception as error:
         logger.exception("Failed to persist chat turn")
         raise HTTPException(
@@ -443,6 +453,18 @@ def _build_citations(ordered_results: list[SearchResult]) -> list[ChatCitation]:
         )
         for reference, result in enumerate(ordered_results, start=1)
     ]
+
+
+def _build_message_metadata(
+    retrieved: _RetrievedChatContext,
+    *,
+    include_evidence: bool,
+) -> ChatMessageMetadata:
+    return ChatMessageMetadata(
+        route=retrieved.route,
+        retrieval_query=retrieved.retrieval_query,
+        evidence=build_evidence_items(retrieved.ordered_results) if include_evidence else [],
+    )
 
 
 @app.get("/vault/selection", response_model=VaultSelectionResponse)
@@ -733,6 +755,7 @@ def chat_with_vault(
             query=payload.query,
             answer=retrieved.early_answer,
             citations=[],
+            metadata=_build_message_metadata(retrieved, include_evidence=False),
             background_tasks=background_tasks,
         )
 
@@ -772,6 +795,7 @@ def chat_with_vault(
             query=payload.query,
             answer=INSUFFICIENT_CONTEXT_ANSWER,
             citations=[],
+            metadata=_build_message_metadata(retrieved, include_evidence=False),
             background_tasks=background_tasks,
         )
 
@@ -782,6 +806,7 @@ def chat_with_vault(
         query=payload.query,
         answer=answer,
         citations=citations,
+        metadata=_build_message_metadata(retrieved, include_evidence=True),
         background_tasks=background_tasks,
     )
 
@@ -846,6 +871,7 @@ def chat_with_vault_stream(
                     query=payload.query,
                     answer=retrieved.early_answer,
                     citations=[],
+                    metadata=_build_message_metadata(retrieved, include_evidence=False),
                     background_tasks=background_tasks,
                     new_conversation_id=target_conversation_id,
                 )
@@ -898,9 +924,11 @@ def chat_with_vault_stream(
             if not answer:
                 raise ValueError("Chat model returned an empty response.")
 
+            has_evidence = True
             if INSUFFICIENT_CONTEXT_ANSWER in answer:
                 answer = INSUFFICIENT_CONTEXT_ANSWER
                 citations = []
+                has_evidence = False
                 yield format_sse_event(
                     state_snapshot(
                         build_evidence_snapshot(
@@ -918,6 +946,7 @@ def chat_with_vault_stream(
                 query=payload.query,
                 answer=answer,
                 citations=citations,
+                metadata=_build_message_metadata(retrieved, include_evidence=has_evidence),
                 background_tasks=background_tasks,
                 new_conversation_id=target_conversation_id,
             )

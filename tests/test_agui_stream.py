@@ -115,6 +115,11 @@ def test_chat_stream_emits_agui_events_and_persists_conversation(selected_fixtur
     assert [m.role for m in saved.messages] == ["user", "assistant"]
     assert saved.messages[1].content == "Recall uses Qdrant [1]."
     assert len(saved.messages[1].citations) == 1
+    assert saved.messages[1].metadata is not None
+    assert saved.messages[1].metadata.route == snapshot["route"]
+    assert len(saved.messages[1].metadata.evidence) == 1
+    assert "Qdrant dense search" in saved.messages[1].metadata.evidence[0].excerpt
+    assert saved.messages[1].metadata.evidence[0].score == 0.92
 
 
 def test_chat_stream_scoped_route_skips_contextualize_and_rerank(selected_fixture_vault) -> None:
@@ -178,6 +183,8 @@ def test_chat_stream_clears_citations_on_insufficient_context(selected_fixture_v
     assert saved is not None
     assert saved.messages[1].content == INSUFFICIENT_CONTEXT_ANSWER
     assert saved.messages[1].citations == []
+    assert saved.messages[1].metadata is not None
+    assert saved.messages[1].metadata.evidence == []
 
 
 def test_chat_stream_no_results_emits_fallback_without_calling_llm(selected_fixture_vault) -> None:

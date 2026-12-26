@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from app.models import ChatCitation, SearchResult
+from app.models import ChatCitation, ChatEvidenceItem, SearchResult
 
 
 def format_sse_event(event: dict[str, Any]) -> str:
@@ -49,6 +49,29 @@ def text_message_end(message_id: str) -> dict[str, Any]:
     return {"type": "TEXT_MESSAGE_END", "messageId": message_id}
 
 
+def build_evidence_items(
+    ordered_results: list[SearchResult],
+    *,
+    excerpt_limit: int = 320,
+) -> list[ChatEvidenceItem]:
+    """Extract compact excerpt and score entries matching numbered citations."""
+    items: list[ChatEvidenceItem] = []
+    for reference, result in enumerate(ordered_results, start=1):
+        text = " ".join(result.chunk.content.split())
+        if len(text) > excerpt_limit:
+            text = f"{text[: excerpt_limit - 1].rstrip()}…"
+        items.append(
+            ChatEvidenceItem(
+                reference=reference,
+                source_path=result.chunk.source_path,
+                heading_path=result.chunk.heading_path,
+                score=round(float(result.score), 4),
+                excerpt=text,
+            )
+        )
+    return items
+
+
 def build_evidence_snapshot(
     *,
     route: str,
@@ -58,25 +81,11 @@ def build_evidence_snapshot(
     excerpt_limit: int = 320,
 ) -> dict[str, Any]:
     """Build the shared UI state snapshot describing retrieval route and cited evidence."""
-    evidence = []
-    for reference, result in enumerate(ordered_results, start=1):
-        text = " ".join(result.chunk.content.split())
-        if len(text) > excerpt_limit:
-            text = f"{text[: excerpt_limit - 1].rstrip()}…"
-        evidence.append(
-            {
-                "reference": reference,
-                "source_path": result.chunk.source_path,
-                "heading_path": result.chunk.heading_path,
-                "score": round(float(result.score), 4),
-                "excerpt": text,
-            }
-        )
-
+    evidence_items = build_evidence_items(ordered_results, excerpt_limit=excerpt_limit)
     return {
         "route": route,
         "retrievalQuery": retrieval_query,
         "citations": [citation.model_dump() for citation in citations],
-        "evidence": evidence,
+        "evidence": [item.model_dump() for item in evidence_items],
     }
 

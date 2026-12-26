@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 from app.config import get_settings
 from app.models import (
     ChatCitation,
+    ChatMessageMetadata,
     ConversationDetail,
     ConversationSummary,
     StoredChatMessage,
@@ -96,6 +97,7 @@ class ConversationStore(Protocol):
         role: Literal["user", "assistant"],
         content: str,
         citations: list[ChatCitation] | None = None,
+        metadata: ChatMessageMetadata | None = None,
     ) -> StoredChatMessage: ...
 
 
@@ -157,6 +159,7 @@ class SqliteConversationStore:
                     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
                     content TEXT NOT NULL,
                     citations_json TEXT NOT NULL DEFAULT '[]',
+                    metadata_json TEXT,
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (conversation_id)
                         REFERENCES conversations (id)
@@ -167,14 +170,20 @@ class SqliteConversationStore:
                     ON messages (conversation_id, seq ASC);
                 """
             )
-            columns = {
+            convo_columns = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(conversations)").fetchall()
             }
-            if "summary_message_count" not in columns:
+            if "summary_message_count" not in convo_columns:
                 conn.execute(
                     "ALTER TABLE conversations ADD COLUMN summary_message_count INTEGER NOT NULL DEFAULT 0"
                 )
+            msg_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if "metadata_json" not in msg_columns:
+                conn.execute("ALTER TABLE messages ADD COLUMN metadata_json TEXT")
 
     def save_active_vault(self, vault_id: UUID, vault_path: Path) -> None:
         now = _utc_now_iso()
@@ -282,7 +291,7 @@ class SqliteConversationStore:
                 return None
             message_rows = conn.execute(
                 """
-                SELECT id, role, content, citations_json, created_at
+                SELECT id, role, content, citations_json, metadata_json, created_at
                 FROM messages
                 WHERE conversation_id = ?
                 ORDER BY seq ASC
@@ -388,11 +397,15 @@ class SqliteConversationStore:
         role: Literal["user", "assistant"],
         content: str,
         citations: list[ChatCitation] | None = None,
+        metadata: ChatMessageMetadata | None = None,
     ) -> StoredChatMessage:
         message_id = uuid4()
         now = _utc_now_iso()
         serialized_citations = json.dumps(
             [citation.model_dump() for citation in (citations or [])]
+        )
+        serialized_metadata = (
+            json.dumps(metadata.model_dump()) if metadata is not None else None
         )
         with self._lock, self._connect() as conn:
             exists = conn.execute(
@@ -410,8 +423,10 @@ class SqliteConversationStore:
 
             conn.execute(
                 """
-                INSERT INTO messages (id, conversation_id, seq, role, content, citations_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (
+                    id, conversation_id, seq, role, content, citations_json, metadata_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(message_id),
@@ -420,6 +435,7 @@ class SqliteConversationStore:
                     role,
                     content,
                     serialized_citations,
+                    serialized_metadata,
                     now,
                 ),
             )
@@ -433,6 +449,7 @@ class SqliteConversationStore:
             role=role,
             content=content,
             citations=list(citations or []),
+            metadata=metadata,
             created_at=now,
         )
 
@@ -446,11 +463,22 @@ class SqliteConversationStore:
         except (TypeError, ValueError):
             citations = []
 
+        metadata: ChatMessageMetadata | None = None
+        raw_metadata_str = row["metadata_json"]
+        if raw_metadata_str:
+            try:
+                raw_metadata = json.loads(raw_metadata_str)
+                if isinstance(raw_metadata, dict):
+                    metadata = ChatMessageMetadata.model_validate(raw_metadata)
+            except (TypeError, ValueError):
+                metadata = None
+
         return StoredChatMessage(
             id=UUID(row["id"]),
             role=row["role"],
             content=row["content"],
             citations=citations,
+            metadata=metadata,
             created_at=row["created_at"],
         )
 

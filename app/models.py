@@ -108,6 +108,24 @@ class ChatCitation(BaseModel):
     )
 
 
+class ChatEvidenceItem(BaseModel):
+    """Retrieved excerpt and relevance score paired with a numbered citation."""
+
+    reference: int = Field(ge=1)
+    source_path: str
+    heading_path: list[str] = Field(default_factory=list)
+    score: float
+    excerpt: str
+
+
+class ChatMessageMetadata(BaseModel):
+    """Persisted retrieval details for rendering interactive evidence after reload."""
+
+    route: str | None = None
+    retrieval_query: str | None = None
+    evidence: list[ChatEvidenceItem] = Field(default_factory=list)
+
+
 class ChatResponse(BaseModel):
     answer: str
     citations: list[ChatCitation]
@@ -145,6 +163,7 @@ class StoredChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     citations: list[ChatCitation] = Field(default_factory=list)
+    metadata: ChatMessageMetadata | None = None
     created_at: str
 
 
