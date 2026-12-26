@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.generator import generate_answer, get_chat_model
+from app.generator import generate_answer, get_chat_model, stream_answer
 
 
 def test_get_chat_model_missing_key_raises() -> None:
@@ -59,3 +59,37 @@ def test_generate_answer_rejects_empty_text_response(content) -> None:
 
     with pytest.raises(ValueError, match="Chat model returned an empty response"):
         generate_answer("A valid prompt", model=mock_model)
+
+
+def test_stream_answer_empty_prompt_raises() -> None:
+    with pytest.raises(ValueError, match="Prompt cannot be empty"):
+        list(stream_answer("   "))
+
+
+def test_stream_answer_preserves_chunk_whitespace_and_handles_blocks() -> None:
+    mock_model = MagicMock()
+    c1 = MagicMock()
+    c1.content = "Recall "
+    c2 = MagicMock()
+    c2.content = [{"text": "streams "}, {"type": "other"}]
+    c3 = MagicMock()
+    c3.content = ""
+    c4 = MagicMock()
+    c4.content = "answers [1]."
+    mock_model.stream.return_value = iter([c1, c2, c3, c4])
+
+    deltas = list(stream_answer("A valid prompt", model=mock_model))
+    assert deltas == ["Recall ", "streams ", "answers [1]."]
+    mock_model.stream.assert_called_once_with("A valid prompt")
+
+
+def test_stream_answer_rejects_empty_stream() -> None:
+    mock_model = MagicMock()
+    c1 = MagicMock()
+    c1.content = "   "
+    c2 = MagicMock()
+    c2.content = [{"type": "image"}]
+    mock_model.stream.return_value = iter([c1, c2])
+
+    with pytest.raises(ValueError, match="Chat model returned an empty response"):
+        list(stream_answer("A valid prompt", model=mock_model))

@@ -57,6 +57,7 @@ class ConversationStore(Protocol):
         self,
         collection_name: str,
         title: str | None = None,
+        conversation_id: UUID | None = None,
     ) -> ConversationSummary: ...
 
     def list_conversations(self, collection_name: str) -> list[ConversationSummary]: ...
@@ -213,8 +214,9 @@ class SqliteConversationStore:
         self,
         collection_name: str,
         title: str | None = None,
+        conversation_id: UUID | None = None,
     ) -> ConversationSummary:
-        conversation_id = uuid4()
+        target_id = conversation_id or uuid4()
         now = _utc_now_iso()
         clean_title = derive_conversation_title(title or "")
         with self._lock, self._connect() as conn:
@@ -223,10 +225,10 @@ class SqliteConversationStore:
                 INSERT INTO conversations (id, collection_name, title, summary, created_at, updated_at)
                 VALUES (?, ?, ?, NULL, ?, ?)
                 """,
-                (str(conversation_id), collection_name, clean_title, now, now),
+                (str(target_id), collection_name, clean_title, now, now),
             )
         return ConversationSummary(
-            id=conversation_id,
+            id=target_id,
             title=clean_title,
             created_at=now,
             updated_at=now,

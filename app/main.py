@@ -2,25 +2,42 @@
 
 import ipaddress
 import logging
+from collections.abc import Iterator
+from dataclasses import dataclass
 from time import perf_counter
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
 
+from app.agui import (
+    build_evidence_snapshot,
+    format_sse_event,
+    run_error,
+    run_finished,
+    run_started,
+    state_snapshot,
+    step_finished,
+    step_started,
+    text_message_content,
+    text_message_end,
+    text_message_start,
+)
 from app.config import get_settings
 from app.context import (
     contextualize_query,
     maybe_summarize_conversation,
     select_prompt_context,
 )
-from app.generator import generate_answer
+from app.generator import generate_answer, stream_answer
 from app.hybrid import get_bm25_index_for_collection, reciprocal_rank_fusion
 from app.indexing import index_vault_incrementally
 from app.ingest import list_vault_entries
 from app.models import (
     ChatCitation,
+    ChatMessage,
     ChatRequest,
     ChatResponse,
     ConversationCreateRequest,
@@ -33,6 +50,7 @@ from app.models import (
     IngestResponse,
     SearchRequest,
     SearchResponse,
+    SearchResult,
     VaultResponse,
     VaultSelectionResponse,
 )
@@ -183,6 +201,7 @@ def _persist_chat_turn(
     answer: str,
     citations: list[ChatCitation],
     background_tasks: BackgroundTasks | None = None,
+    new_conversation_id: UUID | None = None,
 ) -> ChatResponse:
     try:
         store = get_conversation_store()
@@ -190,6 +209,7 @@ def _persist_chat_turn(
             created = store.create_conversation(
                 collection_name=collection_name,
                 title=derive_conversation_title(query),
+                conversation_id=new_conversation_id,
             )
             conversation_id = created.id
         else:
@@ -215,6 +235,214 @@ def _persist_chat_turn(
             collection_name,
         )
     return ChatResponse(answer=answer, citations=citations, conversation_id=conversation_id)
+
+
+@dataclass
+class _RetrievedChatContext:
+    route: str
+    retrieval_query: str | None
+    ordered_results: list[SearchResult]
+    context_note: str | None
+    early_answer: str | None
+    retrieval_total_ms: float
+    sparse_rrf_ms: float
+    rerank_ms: float
+
+
+def _resolve_chat_context(
+    payload: ChatRequest,
+) -> tuple[str, ConversationDetail | None, str | None, list[ChatMessage]]:
+    selection = _require_selected_vault(payload.vault_id)
+    collection_name = collection_name_for_vault(selection.path)
+
+    existing_conversation: ConversationDetail | None = None
+    if payload.conversation_id is not None:
+        existing_conversation = get_conversation_store().get_conversation(
+            payload.conversation_id,
+            collection_name=collection_name,
+        )
+        if existing_conversation is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found for the active vault.",
+            )
+
+    if existing_conversation is not None and existing_conversation.messages:
+        conversation_summary, history = select_prompt_context(
+            existing_conversation.messages,
+            summary=existing_conversation.summary,
+            summary_message_count=existing_conversation.summary_message_count,
+        )
+    else:
+        conversation_summary, history = select_prompt_context(payload.history)
+
+    return collection_name, existing_conversation, conversation_summary, history
+
+
+def _iter_chat_retrieval(
+    payload: ChatRequest,
+    *,
+    collection_name: str,
+    history: list[ChatMessage],
+    conversation_summary: str | None,
+) -> Iterator[tuple[str, Any]]:
+    """Run routing, contextualization, hybrid retrieval, and reranking, yielding AG-UI steps."""
+    context_note = None
+    retrieval_started = perf_counter()
+    route = "vector"
+    retrieval_query: str | None = payload.query
+    sparse_rrf_ms = 0.0
+    rerank_ms = 0.0
+    try:
+        client = get_qdrant_client()
+        explicit_reference = parse_explicit_reference(payload.query)
+        if explicit_reference is not None:
+            route = "scoped"
+            retrieval_query = None
+            file_reference, heading_reference = explicit_reference
+            yield ("event", step_started("retrieve"))
+            scoped_results = retrieve_heading_scoped_chunks(
+                client=client,
+                collection_name=collection_name,
+                file_reference=file_reference,
+                heading_reference=heading_reference,
+            )
+            yield ("event", step_finished("retrieve"))
+            if scoped_results is None:
+                yield (
+                    "result",
+                    _RetrievedChatContext(
+                        route=route,
+                        retrieval_query=None,
+                        ordered_results=[],
+                        context_note=None,
+                        early_answer=EXPLICIT_TARGET_UNRESOLVED_ANSWER,
+                        retrieval_total_ms=(perf_counter() - retrieval_started) * 1000,
+                        sparse_rrf_ms=0.0,
+                        rerank_ms=0.0,
+                    ),
+                )
+                return
+            if sum(len(result.chunk.content) for result in scoped_results) > MAX_SCOPED_CONTEXT_CHARS:
+                context_note = (
+                    "Only part of the explicitly requested section fit in the context. "
+                    "Do not claim the section is complete or infer omitted content."
+                )
+            results = scoped_results
+        else:
+            yield ("event", step_started("contextualize"))
+            retrieval_query = contextualize_query(
+                payload.query,
+                history,
+                summary=conversation_summary,
+            )
+            yield ("event", step_finished("contextualize"))
+
+            settings = get_settings()
+            candidates_k = (
+                max(payload.top_k, settings.rerank_candidates_k)
+                if settings.enable_reranker
+                else payload.top_k
+            )
+            yield ("event", step_started("retrieve"))
+            dense_candidates = search_chunks(
+                client=client,
+                collection_name=collection_name,
+                query=retrieval_query,
+                top_k=candidates_k,
+                score_threshold=payload.score_threshold,
+            )
+            candidates = dense_candidates
+            if settings.enable_hybrid_search and dense_candidates:
+                route = "hybrid"
+                sparse_started = perf_counter()
+                try:
+                    bm25_index = get_bm25_index_for_collection(client, collection_name)
+                    sparse_candidates = bm25_index.search(
+                        retrieval_query, top_k=settings.sparse_top_k
+                    )
+                    if sparse_candidates:
+                        candidates = reciprocal_rank_fusion(
+                            [dense_candidates, sparse_candidates],
+                            k=settings.rrf_k,
+                            top_k=candidates_k,
+                        )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("Sparse retrieval failed: %s; using dense candidates", e)
+                finally:
+                    sparse_rrf_ms = (perf_counter() - sparse_started) * 1000
+            yield ("event", step_finished("retrieve"))
+
+            if settings.enable_reranker and candidates:
+                yield ("event", step_started("rerank"))
+                rerank_started = perf_counter()
+                results = rerank_search_results(
+                    query=retrieval_query,
+                    results=candidates,
+                    top_k=payload.top_k,
+                )
+                rerank_ms = (perf_counter() - rerank_started) * 1000
+                yield ("event", step_finished("rerank"))
+            else:
+                results = candidates[:payload.top_k]
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to query vectorstore: {error}",
+        ) from error
+
+    retrieval_total_ms = (perf_counter() - retrieval_started) * 1000
+    if not results:
+        logger.info(
+            "timing stage=chat.pipeline route=%s retrieval_total_ms=%.2f sparse_rrf_ms=%.2f "
+            "rerank_ms=%.2f prompt_ms=0.00 result_count=0",
+            route,
+            retrieval_total_ms,
+            sparse_rrf_ms,
+            rerank_ms,
+        )
+        yield (
+            "result",
+            _RetrievedChatContext(
+                route=route,
+                retrieval_query=retrieval_query,
+                ordered_results=[],
+                context_note=None,
+                early_answer=INSUFFICIENT_CONTEXT_ANSWER,
+                retrieval_total_ms=retrieval_total_ms,
+                sparse_rrf_ms=sparse_rrf_ms,
+                rerank_ms=rerank_ms,
+            ),
+        )
+        return
+
+    ordered_results = sort_results_sequentially(results)
+    yield (
+        "result",
+        _RetrievedChatContext(
+            route=route,
+            retrieval_query=retrieval_query,
+            ordered_results=ordered_results,
+            context_note=context_note,
+            early_answer=None,
+            retrieval_total_ms=retrieval_total_ms,
+            sparse_rrf_ms=sparse_rrf_ms,
+            rerank_ms=rerank_ms,
+        ),
+    )
+
+
+def _build_citations(ordered_results: list[SearchResult]) -> list[ChatCitation]:
+    return [
+        ChatCitation(
+            reference=reference,
+            source_path=result.chunk.source_path,
+            heading_path=result.chunk.heading_path,
+        )
+        for reference, result in enumerate(ordered_results, start=1)
+    ]
 
 
 @app.get("/vault/selection", response_model=VaultSelectionResponse)
@@ -483,154 +711,49 @@ def chat_with_vault(
 ) -> ChatResponse:
     """Retrieve relevant notes and generate an answer with source references."""
     require_local_application(request)
-    selection = _require_selected_vault(payload.vault_id)
-    collection_name = collection_name_for_vault(selection.path)
+    collection_name, existing_conversation, conversation_summary, history = _resolve_chat_context(
+        payload
+    )
 
-    existing_conversation: ConversationDetail | None = None
-    if payload.conversation_id is not None:
-        existing_conversation = get_conversation_store().get_conversation(
-            payload.conversation_id,
-            collection_name=collection_name,
-        )
-        if existing_conversation is None:
-            raise HTTPException(
-                status_code=404,
-                detail="Conversation not found for the active vault.",
-            )
+    retrieved: _RetrievedChatContext | None = None
+    for kind, value in _iter_chat_retrieval(
+        payload,
+        collection_name=collection_name,
+        history=history,
+        conversation_summary=conversation_summary,
+    ):
+        if kind == "result":
+            retrieved = value
 
-    if existing_conversation is not None and existing_conversation.messages:
-        conversation_summary, history = select_prompt_context(
-            existing_conversation.messages,
-            summary=existing_conversation.summary,
-            summary_message_count=existing_conversation.summary_message_count,
-        )
-    else:
-        conversation_summary, history = select_prompt_context(payload.history)
-
-    context_note = None
-    retrieval_started = perf_counter()
-    route = "vector"
-    sparse_rrf_ms = 0.0
-    rerank_ms = 0.0
-    prompt_ms = 0.0
-    try:
-        client = get_qdrant_client()
-        explicit_reference = parse_explicit_reference(payload.query)
-        if explicit_reference is not None:
-            route = "scoped"
-            file_reference, heading_reference = explicit_reference
-            scoped_results = retrieve_heading_scoped_chunks(
-                client=client,
-                collection_name=collection_name,
-                file_reference=file_reference,
-                heading_reference=heading_reference,
-            )
-            if scoped_results is None:
-                return _persist_chat_turn(
-                    collection_name=collection_name,
-                    existing_conversation=existing_conversation,
-                    query=payload.query,
-                    answer=EXPLICIT_TARGET_UNRESOLVED_ANSWER,
-                    citations=[],
-                    background_tasks=background_tasks,
-                )
-            if sum(len(result.chunk.content) for result in scoped_results) > MAX_SCOPED_CONTEXT_CHARS:
-                context_note = (
-                    "Only part of the explicitly requested section fit in the context. "
-                    "Do not claim the section is complete or infer omitted content."
-                )
-            results = scoped_results
-        else:
-            retrieval_query = contextualize_query(
-                payload.query,
-                history,
-                summary=conversation_summary,
-            )
-            settings = get_settings()
-            candidates_k = max(payload.top_k, settings.rerank_candidates_k) if settings.enable_reranker else payload.top_k
-            dense_candidates = search_chunks(
-                client=client,
-                collection_name=collection_name,
-                query=retrieval_query,
-                top_k=candidates_k,
-                score_threshold=payload.score_threshold,
-            )
-            candidates = dense_candidates
-            if settings.enable_hybrid_search and dense_candidates:
-                route = "hybrid"
-                sparse_started = perf_counter()
-                try:
-                    bm25_index = get_bm25_index_for_collection(client, collection_name)
-                    sparse_candidates = bm25_index.search(
-                        retrieval_query, top_k=settings.sparse_top_k
-                    )
-                    if sparse_candidates:
-                        candidates = reciprocal_rank_fusion(
-                            [dense_candidates, sparse_candidates],
-                            k=settings.rrf_k,
-                            top_k=candidates_k,
-                        )
-                except Exception as e:  # noqa: BLE001
-                    logger.warning('Sparse retrieval failed: %s; using dense candidates', e)
-                finally:
-                    sparse_rrf_ms = (perf_counter() - sparse_started) * 1000
-            if settings.enable_reranker and candidates:
-                rerank_started = perf_counter()
-                results = rerank_search_results(
-                    query=retrieval_query,
-                    results=candidates,
-                    top_k=payload.top_k,
-                )
-                rerank_ms = (perf_counter() - rerank_started) * 1000
-            else:
-                results = candidates[:payload.top_k]
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    except Exception as error:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to query vectorstore: {error}",
-        ) from error
-
-    retrieval_total_ms = (perf_counter() - retrieval_started) * 1000
-
-    if not results:
-        logger.info(
-            "timing stage=chat.pipeline route=%s retrieval_total_ms=%.2f sparse_rrf_ms=%.2f "
-            "rerank_ms=%.2f prompt_ms=0.00 result_count=0",
-            route,
-            retrieval_total_ms,
-            sparse_rrf_ms,
-            rerank_ms,
-        )
+    assert retrieved is not None
+    if retrieved.early_answer is not None:
         return _persist_chat_turn(
             collection_name=collection_name,
             existing_conversation=existing_conversation,
             query=payload.query,
-            answer=INSUFFICIENT_CONTEXT_ANSWER,
+            answer=retrieved.early_answer,
             citations=[],
             background_tasks=background_tasks,
         )
 
     prompt_started = perf_counter()
-    ordered_results = sort_results_sequentially(results)
     prompt = build_rag_prompt(
         payload.query,
-        ordered_results,
+        retrieved.ordered_results,
         history=history,
-        context_note=context_note,
+        context_note=retrieved.context_note,
         conversation_summary=conversation_summary,
     )
     prompt_ms = (perf_counter() - prompt_started) * 1000
     logger.info(
         "timing stage=chat.pipeline route=%s retrieval_total_ms=%.2f sparse_rrf_ms=%.2f "
         "rerank_ms=%.2f prompt_ms=%.2f result_count=%d prompt_chars=%d",
-        route,
-        retrieval_total_ms,
-        sparse_rrf_ms,
-        rerank_ms,
+        retrieved.route,
+        retrieved.retrieval_total_ms,
+        retrieved.sparse_rrf_ms,
+        retrieved.rerank_ms,
         prompt_ms,
-        len(ordered_results),
+        len(retrieved.ordered_results),
         len(prompt),
     )
 
@@ -652,14 +775,7 @@ def chat_with_vault(
             background_tasks=background_tasks,
         )
 
-    citations = [
-        ChatCitation(
-            reference=reference,
-            source_path=result.chunk.source_path,
-            heading_path=result.chunk.heading_path,
-        )
-        for reference, result in enumerate(ordered_results, start=1)
-    ]
+    citations = _build_citations(retrieved.ordered_results)
     return _persist_chat_turn(
         collection_name=collection_name,
         existing_conversation=existing_conversation,
@@ -667,4 +783,167 @@ def chat_with_vault(
         answer=answer,
         citations=citations,
         background_tasks=background_tasks,
+    )
+
+
+@app.post("/chat/stream")
+def chat_with_vault_stream(
+    payload: ChatRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> StreamingResponse:
+    """Stream retrieval progress, shared evidence state, and answer deltas as AG-UI SSE events."""
+    require_local_application(request)
+    collection_name, existing_conversation, conversation_summary, history = _resolve_chat_context(
+        payload
+    )
+
+    target_conversation_id = (
+        existing_conversation.id if existing_conversation is not None else uuid4()
+    )
+    thread_id = str(target_conversation_id)
+    run_id = str(uuid4())
+    message_id = str(uuid4())
+
+    def event_stream() -> Iterator[str]:
+        started = perf_counter()
+        status_code = 200
+        try:
+            yield format_sse_event(run_started(thread_id=thread_id, run_id=run_id))
+
+            retrieved: _RetrievedChatContext | None = None
+            for kind, value in _iter_chat_retrieval(
+                payload,
+                collection_name=collection_name,
+                history=history,
+                conversation_summary=conversation_summary,
+            ):
+                if kind == "event":
+                    yield format_sse_event(value)
+                elif kind == "result":
+                    retrieved = value
+
+            assert retrieved is not None
+            if retrieved.early_answer is not None:
+                yield format_sse_event(
+                    state_snapshot(
+                        build_evidence_snapshot(
+                            route=retrieved.route,
+                            retrieval_query=retrieved.retrieval_query,
+                            citations=[],
+                            ordered_results=[],
+                        )
+                    )
+                )
+                yield format_sse_event(text_message_start(message_id=message_id))
+                yield format_sse_event(
+                    text_message_content(message_id=message_id, delta=retrieved.early_answer)
+                )
+                yield format_sse_event(text_message_end(message_id=message_id))
+                _persist_chat_turn(
+                    collection_name=collection_name,
+                    existing_conversation=existing_conversation,
+                    query=payload.query,
+                    answer=retrieved.early_answer,
+                    citations=[],
+                    background_tasks=background_tasks,
+                    new_conversation_id=target_conversation_id,
+                )
+                yield format_sse_event(run_finished(thread_id=thread_id, run_id=run_id))
+                return
+
+            prompt_started = perf_counter()
+            prompt = build_rag_prompt(
+                payload.query,
+                retrieved.ordered_results,
+                history=history,
+                context_note=retrieved.context_note,
+                conversation_summary=conversation_summary,
+            )
+            prompt_ms = (perf_counter() - prompt_started) * 1000
+            logger.info(
+                "timing stage=chat.pipeline route=%s retrieval_total_ms=%.2f sparse_rrf_ms=%.2f "
+                "rerank_ms=%.2f prompt_ms=%.2f result_count=%d prompt_chars=%d",
+                retrieved.route,
+                retrieved.retrieval_total_ms,
+                retrieved.sparse_rrf_ms,
+                retrieved.rerank_ms,
+                prompt_ms,
+                len(retrieved.ordered_results),
+                len(prompt),
+            )
+
+            citations = _build_citations(retrieved.ordered_results)
+            yield format_sse_event(
+                state_snapshot(
+                    build_evidence_snapshot(
+                        route=retrieved.route,
+                        retrieval_query=retrieved.retrieval_query,
+                        citations=citations,
+                        ordered_results=retrieved.ordered_results,
+                    )
+                )
+            )
+
+            yield format_sse_event(step_started("generate"))
+            yield format_sse_event(text_message_start(message_id=message_id))
+            chunks: list[str] = []
+            for delta in stream_answer(prompt):
+                chunks.append(delta)
+                yield format_sse_event(text_message_content(message_id=message_id, delta=delta))
+            yield format_sse_event(text_message_end(message_id=message_id))
+            yield format_sse_event(step_finished("generate"))
+
+            answer = "".join(chunks).strip()
+            if not answer:
+                raise ValueError("Chat model returned an empty response.")
+
+            if INSUFFICIENT_CONTEXT_ANSWER in answer:
+                answer = INSUFFICIENT_CONTEXT_ANSWER
+                citations = []
+                yield format_sse_event(
+                    state_snapshot(
+                        build_evidence_snapshot(
+                            route=retrieved.route,
+                            retrieval_query=retrieved.retrieval_query,
+                            citations=[],
+                            ordered_results=[],
+                        )
+                    )
+                )
+
+            _persist_chat_turn(
+                collection_name=collection_name,
+                existing_conversation=existing_conversation,
+                query=payload.query,
+                answer=answer,
+                citations=citations,
+                background_tasks=background_tasks,
+                new_conversation_id=target_conversation_id,
+            )
+            yield format_sse_event(run_finished(thread_id=thread_id, run_id=run_id))
+        except HTTPException as error:
+            status_code = error.status_code
+            yield format_sse_event(
+                run_error(str(error.detail), code=f"HTTP_{error.status_code}")
+            )
+        except Exception as error:
+            status_code = 500
+            logger.exception("AG-UI chat stream failed")
+            yield format_sse_event(run_error(str(error)))
+        finally:
+            logger.info(
+                "timing stage=chat.stream status_code=%d duration_ms=%.2f",
+                status_code,
+                (perf_counter() - started) * 1000,
+            )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+        background=background_tasks,
     )

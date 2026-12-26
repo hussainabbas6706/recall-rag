@@ -1,6 +1,7 @@
 """Answer generation using Google's Gemini chat model."""
 
 import logging
+from collections.abc import Iterator
 from time import perf_counter
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -31,22 +32,25 @@ def get_chat_model(api_key: str | None = None) -> BaseChatModel:
     )
 
 
-def extract_response_text(response: object) -> str:
-    """Extract clean text from a LangChain chat model response payload."""
+def _extract_raw_text(response: object) -> str:
+    """Extract raw text from a LangChain message/chunk without stripping whitespace."""
     content = getattr(response, "content", response)
     if isinstance(content, str):
-        text = content
-    elif isinstance(content, list):
+        return content
+    if isinstance(content, list):
         parts: list[str] = []
         for part in content:
             if isinstance(part, str):
                 parts.append(part)
             elif isinstance(part, dict) and "text" in part:
                 parts.append(str(part["text"]))
-        text = "".join(parts)
-    else:
-        text = str(content)
-    return text.strip()
+        return "".join(parts)
+    return str(content)
+
+
+def extract_response_text(response: object) -> str:
+    """Extract clean text from a LangChain chat model response payload."""
+    return _extract_raw_text(response).strip()
 
 
 def generate_answer(
@@ -83,3 +87,33 @@ def generate_answer(
     if not clean_answer:
         raise ValueError("Chat model returned an empty response.")
     return clean_answer
+
+
+def stream_answer(
+    prompt: str,
+    model: BaseChatModel | None = None,
+) -> Iterator[str]:
+    """Stream answer deltas from a pre-built RAG prompt."""
+    clean_prompt = prompt.strip()
+    if not clean_prompt:
+        raise ValueError("Prompt cannot be empty.")
+
+    chat_model = model or get_chat_model()
+    generation_started = perf_counter()
+    emitted_non_whitespace = False
+    try:
+        for chunk in chat_model.stream(clean_prompt):
+            text = _extract_raw_text(chunk)
+            if not text:
+                continue
+            if text.strip():
+                emitted_non_whitespace = True
+            yield text
+    finally:
+        logger.info(
+            "timing stage=generation.gemini_stream duration_ms=%.2f",
+            (perf_counter() - generation_started) * 1000,
+        )
+
+    if not emitted_non_whitespace:
+        raise ValueError("Chat model returned an empty response.")
