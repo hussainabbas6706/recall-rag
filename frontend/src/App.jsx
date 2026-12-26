@@ -732,6 +732,12 @@ function App() {
                   messageId: assistantMsgId,
                   ref: citations[0].reference,
                 })
+              } else {
+                setSelectedEvidence((current) =>
+                  current.messageId === assistantMsgId
+                    ? { messageId: null, ref: null }
+                    : current,
+                )
               }
             } else if (event.type === 'TEXT_MESSAGE_CONTENT') {
               const delta = event.delta || ''

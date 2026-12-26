@@ -33,6 +33,9 @@ def test_needs_contextualization_detects_pronouns_followups_and_short_queries() 
     assert needs_contextualization("How does it handle sparse search?", history) is True
     assert needs_contextualization("And what database stores vectors?", history) is True
     assert needs_contextualization("Code freeze date?", history) is True
+    assert needs_contextualization("What is recall", history) is False
+    assert needs_contextualization("What is it?", history) is True
+    assert needs_contextualization("Explain BM25", history) is False
 
 
 def test_contextualize_query_skips_llm_when_standalone() -> None:

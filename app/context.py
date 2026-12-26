@@ -40,6 +40,16 @@ _FOLLOWUP_PREFIXES = (
     "the first",
     "the second",
 )
+_STANDALONE_QUESTION_PREFIXES = (
+    "what is ",
+    "what are ",
+    "who is ",
+    "who are ",
+    "define ",
+    "explain ",
+    "summarize ",
+    "list ",
+)
 
 
 def needs_contextualization(query: str, history: Sequence[ChatMessage]) -> bool:
@@ -54,6 +64,8 @@ def needs_contextualization(query: str, history: Sequence[ChatMessage]) -> bool:
         return True
     if any(lowered.startswith(prefix) for prefix in _FOLLOWUP_PREFIXES):
         return True
+    if any(lowered.startswith(prefix) for prefix in _STANDALONE_QUESTION_PREFIXES):
+        return False
     return len(clean.split()) <= 4
 
 
@@ -107,6 +119,8 @@ def contextualize_query(
         "Rewrite the follow-up question below into one self-contained search query "
         "for retrieving notes from a personal Markdown vault.\n"
         "Preserve exact technical terms, filenames, and proper nouns from the conversation. "
+        "If the question is already standalone or introduces a new topic unrelated to the "
+        "conversation, return it verbatim unchanged. "
         "Do NOT answer the question. Return ONLY the rewritten query on a single line.\n\n"
         f"{summary_section}"
         f"Recent messages:\n{recent_turns}\n\n"
